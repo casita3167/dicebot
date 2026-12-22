@@ -4153,12 +4153,18 @@ async def handle_pbta_roll(message, args, target_type):
 def _is_plain_int(s):
     return re.fullmatch(r'-?\d+', s or '') is not None
 
-SC_USAGE = "格式錯誤，請使用：\n`.sc 成功損失/失敗損失`　→ 自動抓本頻道啟用中角色卡的目前 SAN（例如 `.sc 1/1d6`）\n`.sc 目前SAN 成功損失/失敗損失`　→ 手動指定目前 SAN，不會更動角色卡（例如 `.sc 50 1/1d6`）"
+SC_USAGE = "格式錯誤，請使用：\n`.SC SAN 成功/失敗`　→ 自動抓本頻道啟用中角色卡的目前 SAN（例如 `.SC SAN 1/1d6`）\n`.sc 目前SAN 成功損失/失敗損失`　→ 手動指定目前 SAN，不會更動角色卡（例如 `.sc 50 1/1d6`）"
 
 async def handle_sc_roll(message, args, target_type):
     parts = args.split()
     manual_san = None
     success_loss = fail_loss = None
+
+    if parts and parts[0].lower() == 'san':
+        if len(parts) != 2 or parts[1].count('/') != 1 or not all(parts[1].split('/')):
+            await send_result(message, SC_USAGE, title="SAN 檢定錯誤", color=0xff0000, target_type=target_type)
+            return
+        parts = parts[1:]
 
     if len(parts) == 1 and '/' in parts[0]:
         success_loss, fail_loss = parts[0].split('/', 1)
