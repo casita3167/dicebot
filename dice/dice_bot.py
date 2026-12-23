@@ -20,6 +20,7 @@ import discord
 from discord.ext import commands
 import party_poll
 import pbta
+import npc_sheet
 import daily_tarot
 import re
 import random
@@ -1285,6 +1286,18 @@ class NpcFormView(discord.ui.View):
         super().__init__(timeout=300)
         self.guild_id = guild_id
         self.add_item(discord.ui.Button(label="📝 開啟網頁表單（可貼劇本自動辨識）", style=discord.ButtonStyle.link, url=NPC_FORM_URL))
+
+    @discord.ui.button(label="同步試算表", row=1, style=discord.ButtonStyle.success)
+    async def sync_sheet(self, interaction, button):
+        await npc_sheet.start(interaction, 'sync')
+
+    @discord.ui.button(label="PbtA 擲骰", row=1, style=discord.ButtonStyle.primary)
+    async def roll_sheet(self, interaction, button):
+        await npc_sheet.start(interaction, 'roll')
+
+    @discord.ui.button(label="更換試算表", row=1)
+    async def bind_sheet(self, interaction, button):
+        await npc_sheet.start(interaction, 'bind')
 
     @discord.ui.button(label="➕ 新增/覆蓋 NPC", style=discord.ButtonStyle.primary)
     async def add_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -8330,7 +8343,7 @@ async def _dot_npc(message, cmd, cmd_lower):
             embed=discord.Embed(
                 title="🧾 NPC 卡",
                 description=(
-                    "點下面按鈕：新增/覆蓋、局部更新、查看、刪除，或開啟網頁表單。\n"
+                    "PbtA：本頻道 GM 首次按「同步試算表」貼上連結，之後按同一鍵更新。同步會取代此頻道的 PbtA NPC 清單。按「PbtA 擲骰」選角色與屬性。\nCoC：新增、更新、查看、刪除或開啟網頁表單。\n"
                     "「查看」「刪除」會跳出選單直接選 NPC，不用打名稱。\n"
                     "`.npc hp 名稱 +5`／`-1d6`／`10`　快速調整 HP（用法同 `.hp`）\n"
                     "`.npc cc 名稱 技能[,技能2]`　用卡上技能值檢定（支援 cc1/cc2/ccn1/ccn2 後綴）"
