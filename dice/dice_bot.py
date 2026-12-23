@@ -3161,6 +3161,9 @@ async def handle_coc_roll(message, args, target_type, bonus_dice=0, forced_repea
                     color=0x00aaff,
                 )
                 view = PCSkillSelectView(message.author.id, message, bonus_dice, target_type, matches)
+                if getattr(message, 'roll_response', None):
+                    await message.roll_response.edit(content=None, embed=embed, view=view)
+                    return
                 await send_ephemeral_menu(message, embed, view)
                 return
             else:
@@ -4270,6 +4273,9 @@ async def handle_calc_roll(message, expr, target_type):
 async def send_result(message, content, title=None, color=0x00aaff, target_type='channel'):
     embed = discord.Embed(title=title, description=content, color=color)
     embed.set_footer(text=message.author.display_name, icon_url=message.author.display_avatar.url)
+    if target_type == 'channel' and getattr(message, 'roll_response', None):
+        await message.roll_response.edit(content=None, embed=embed)
+        return
     if target_type == 'channel':
         await message.channel.send(embed=embed)
     elif target_type == 'self':
@@ -9225,7 +9231,7 @@ def render_help(label, more=False):
             description=HELP_LOAD_ERROR or "說明內容目前是空的。",
             color=0xffaa00,
         )
-        return embed, None
+        return embed, PlayMenu()
     if label not in HELP_SECTIONS:
         label = help_default_key()
     content, more_content = HELP_SECTIONS[label]
@@ -9244,7 +9250,7 @@ class HelpSelect(discord.ui.Select):
             discord.SelectOption(label=label[:100], value=label[:100])
             for label in HELP_SECTIONS
         ] or [discord.SelectOption(label="（尚未載入說明檔）", value="__none__")]
-        super().__init__(placeholder="選擇想看的說明分類…", options=options[:25], min_values=1, max_values=1, custom_id="help:section")
+        super().__init__(placeholder="選擇想看的說明分類…", options=options[:25], min_values=1, max_values=1, custom_id="help:section", row=2)
 
     async def callback(self, interaction: discord.Interaction):
         embed, view = render_help(self.values[0])
@@ -9255,7 +9261,7 @@ class HelpSelect(discord.ui.Select):
 class HelpMoreButton(discord.ui.Button):
     """在「第一層」與「更多」之間切換。沒有寫 `--- 更多 ---` 的分類會被送成停用狀態。"""
     def __init__(self, label="▸ 更多"):
-        super().__init__(label=label, style=discord.ButtonStyle.secondary, custom_id="help:more")
+        super().__init__(label=label, style=discord.ButtonStyle.secondary, custom_id="help:more", row=3)
 
     async def callback(self, interaction: discord.Interaction):
         if interaction.message.embeds:
@@ -9267,14 +9273,162 @@ class HelpMoreButton(discord.ui.Button):
         await interaction.response.edit_message(embed=embed, view=view)
 
 
-class HelpView(discord.ui.View):
+def menu_request(content, bot_id):
+    return content.lower() in ('.選單', '.menu', '骰娘選單') or (
+        bot_id is not None and content in (f'<@{bot_id}>', f'<@!{bot_id}>')
+    )
+
+
+def search_guide(query):
+    """直接搜尋目前載入的說明，包含「更多」和標題後的指令範例。"""
+    key = query.strip().casefold()
+    aliases = {'扣血': 'hp', '血量': 'hp', '扣理智': '.sc', '理智': '.sc',
+               'san': '.sc', '私骰': '暗骰', '升級': '成長', '追車': '追逐'}
+    term = aliases.get(key, key)
+    if not term:
+        return '請輸入想找的功能，例如「先攻」。'
+    hits = []
+    for label, layers in HELP_SECTIONS.items():
+        for layer in layers:
+            lines = (layer or '').splitlines()
+            for i, line in enumerate(lines):
+                if term not in line.casefold():
+                    continue
+                sample = line.strip()
+                if not line.startswith(' ') and i + 1 < len(lines):
+                    sample += '  ' + lines[i + 1].strip()
+                hits.append((not sample.casefold().startswith(term), label, sample[:175]))
+    if not hits:
+        return '找不到相關說明。試試「角色卡」、「成長」或「暗骰」，也可以從分類選單查詢。'
+    hits.sort(key=lambda hit: hit[0])
+    return '\n'.join(f'**{label}**  {sample}' for _, label, sample in hits[:8])
+
+
+class GuideSearch(discord.ui.Modal, title='你想做什麼？'):
+    query = discord.ui.TextInput(label='功能或指令', placeholder='例如：先攻、暗骰、扣血、成長', max_length=40)
+
+    async def on_submit(self, interaction):
+        await interaction.response.send_message(
+            embed=discord.Embed(title='指令速查', description=search_guide(self.query.value), color=0x247B73),
+            ephemeral=True)
+
+
+def quick_args(kind, values):
+    fields = [v.strip().lower().replace('ｄ', 'd') for v in values]
+    dice = r'[1-9][0-9]?d[1-9][0-9]{0,3}'
+    if kind == 'dice':
+        count, sides, mod = fields
+        expr = f'{count}d{sides}'
+        if not re.fullmatch(dice, expr) or (mod and not re.fullmatch(r'[+-]?[0-9]{1,4}', mod)):
+            raise ValueError('請填 1～99 顆、每顆 1～9999 面。修正值可以填 +3、-2 或留空。')
+        return expr + (f'{int(mod):+d}' if mod else '')
+    if kind == 'skill':
+        name, value, bonus = values
+        name, value, bonus = name.strip(), value.strip(), bonus.strip() or '0'
+        if not name or name.isdigit() or re.search(r'[\s,，@]', name) or (value and not re.fullmatch('[0-9]{1,3}', value)):
+            raise ValueError('請填一個技能名稱，例如「偵查」。技能值請填數字或留空。')
+        if bonus not in ('0', '1', '+1', '2', '+2', '-1', '-2'):
+            raise ValueError('獎勵骰填 1 或 2，懲罰骰填 -1 或 -2，普通檢定留空。')
+        return f'{value} {name}'.strip(), int(bonus)
+    success, failure, san = fields
+    if not all(re.fullmatch(fr'(?:[0-9]{{1,3}}|{dice}(?:\+[0-9]{{1,3}})?)', x) for x in (success, failure)):
+        raise ValueError('成功和失敗的損失請分開填，例如成功填 0，失敗填 1d6。')
+    if san and not re.fullmatch('[0-9]{1,3}', san):
+        raise ValueError('目前 SAN 請填數字，或留空使用角色卡。')
+    return f"{san or 'SAN'} {success}/{failure}"
+
+
+class QuickRoll(discord.ui.Modal):
+    forms = {
+        'dice': ('公開擲骰', [('幾顆？', '2'), ('每顆幾面？', '6'), ('修正值（可留空）', '+3 或 -2')]),
+        'skill': ('公開技能檢定', [('技能或屬性', '偵查、聆聽或敏捷，擇一填寫'),
+                              ('技能值（留空讀取角色卡）', '60'), ('獎勵或懲罰骰（可留空）', '獎勵填 1 或 2，懲罰填 -1 或 -2')]),
+        'san': ('公開理智檢定', [('成功損失', '0'), ('失敗損失', '1d6'),
+                            ('目前 SAN（留空會扣角色卡，填值不扣卡）', '例如 55')]),
+    }
+
+    def __init__(self, kind):
+        title, inputs = self.forms[kind]
+        super().__init__(title=title, timeout=300)
+        self.kind = kind
+        for i, (label, example) in enumerate(inputs):
+            self.add_item(discord.ui.TextInput(label=label, placeholder=example,
+                          max_length=30, required=i == 0 or (i == 1 and kind != 'skill')))
+
+    async def on_submit(self, interaction):
+        try:
+            args = quick_args(self.kind, [item.value for item in self.children])
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        perms = interaction.permissions
+        allowed = perms.send_messages_in_threads if isinstance(interaction.channel, discord.Thread) else perms.send_messages
+        if not allowed:
+            await interaction.response.send_message('你沒有在這裡發言的權限。', ephemeral=True)
+            return
+        # 每次擲骰都有自己的公開訊息，成長紀錄可直接跳回結果。
+        msg = _InteractionMessageShim(interaction)
+        await interaction.response.send_message('擲骰中…')
+        msg.roll_response = await interaction.original_response()
+        msg.jump_url = msg.roll_response.jump_url
+        if self.kind == 'skill':
+            await handle_coc_roll(msg, args[0], 'channel', bonus_dice=args[1])
+        elif self.kind == 'san':
+            await handle_sc_roll(msg, args, 'channel')
+        else:
+            result = parse_dice_expression(args)
+            note = maybe_capture_init_roll(msg, 'channel', result.total)
+            await send_result(msg, result.format() + (note or ''), title='🎲 擲骰結果')
+
+
+class PlayMenu(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label='擲骰', emoji='🎲', style=discord.ButtonStyle.primary, custom_id='play:dice', row=0)
+    async def dice(self, interaction, button):
+        await interaction.response.send_modal(QuickRoll('dice'))
+
+    @discord.ui.button(label='技能檢定', style=discord.ButtonStyle.primary, custom_id='play:skill', row=0)
+    async def skill(self, interaction, button):
+        await interaction.response.send_modal(QuickRoll('skill'))
+
+    @discord.ui.button(label='理智檢定', style=discord.ButtonStyle.primary, custom_id='play:san', row=0)
+    async def san(self, interaction, button):
+        await interaction.response.send_modal(QuickRoll('san'))
+
+    @discord.ui.button(label='我的角色卡', custom_id='play:pc', row=1)
+    async def cards(self, interaction, button):
+        await interaction.response.send_message('第一次使用請先建立角色卡，再按「啟用」選擇本頻道的角色。',
+                                                view=PCMainPanelView(), ephemeral=True)
+
+    @discord.ui.button(label='查指令', emoji='🔎', custom_id='play:search', row=1)
+    async def search(self, interaction, button):
+        await interaction.response.send_modal(GuideSearch())
+
+    @discord.ui.button(label='完整說明', custom_id='play:guide', row=1)
+    async def guide(self, interaction, button):
+        embed, view = render_help(help_default_key())
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+async def send_play_menu(message):
+    embed = discord.Embed(title='D!ce ｜ 跑團選單', color=0x247B73, description=(
+        '第一次玩？從 **我的角色卡** 建立並啟用角色。也可以直接擲骰。\n'
+        '擲骰和檢定結果會公開。理智檢定若留空目前 SAN，會更新角色卡。\n\n'
+        '想找先攻、暗骰或成長？按 **查指令**，輸入關鍵字。'))
+    embed.set_footer(text='單獨 @ 我就能開啟選單，也可以把這則訊息釘選起來。')
+    await message.channel.send(embed=embed, view=PlayMenu())
+
+
+class HelpView(PlayMenu):
     """說明選單。persistent view（timeout=None＋固定 custom_id，並在 on_ready 註冊）：
     不會讀到一半失效，bot 重啟後舊訊息的選單也還能用。
     說明內容人人可看，所以不做「只有叫出來的人能操作」的限制。
     注意：`.help reload` 之後才發出的訊息才會用到新的分類清單；已經發在頻道裡的舊訊息
     選單選項是當時產生的，重新輸入 `.help` 即可拿到最新版。"""
     def __init__(self, more_enabled=True, more_label="▸ 更多"):
-        super().__init__(timeout=None)
+        super().__init__()
         self.add_item(HelpSelect())
         button = HelpMoreButton(more_label)
         button.disabled = not more_enabled
@@ -9336,6 +9490,10 @@ async def on_message(message):
     if message.author.bot:
         return
     content = message.content.strip()
+
+    if message.guild and menu_request(content, getattr(bot.user, 'id', None)):
+        await send_play_menu(message)
+        return
 
     # 角色卡等待貼上狀態：.pc set 之後，同頻道同一人下一則「非指令」訊息會被當成角色卡文字解析，
     # 可以直接貼文字，也可以改附加 .txt／.json 檔案（有附件時優先吃附件內容，忽略訊息文字本身）。
