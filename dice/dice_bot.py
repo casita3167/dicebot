@@ -19,6 +19,7 @@
 import discord
 from discord.ext import commands
 import party_poll
+import pbta
 import daily_tarot
 import re
 import random
@@ -8471,7 +8472,12 @@ async def _dot_pbta(message, cmd, cmd_lower):
     if re.match(r'^(?:pbta|p)(?![a-z])', cmd_lower):
         # 修正：pbta 要切掉 4 個字元（原本 cmd[3:] 會把尾巴的 'a' 留在參數裡導致解析失敗）
         rest = cmd[4:].strip() if cmd_lower.startswith('pbta') else cmd[1:].strip()
-        await handle_pbta_roll(message, rest, 'channel')
+        if not rest and cmd_lower == 'pbta':
+            await message.channel.send('按下方按鈕設定角色、管理規則或進行檢定。', view=pbta.Launch())
+        elif not rest or re.match(r'^2d6', rest, re.I):
+            await handle_pbta_roll(message, rest or '2d6', 'channel')
+        else:
+            await pbta.text_roll(message, rest, bot)
         return True
     return False
 
@@ -9644,7 +9650,18 @@ async def slash_fortune(interaction: discord.Interaction):
     await slash_tarot.callback(interaction)
 
 
+@bot.tree.command(name='pbta', description='設定 PbtA 角色、屬性與自訂動作')
+@discord.app_commands.guild_only()
+async def slash_pbta(interaction: discord.Interaction):
+    await pbta.open_panel(interaction)
+
+
 class PlayMenu(discord.ui.View):
+    @discord.ui.button(label='PbtA', custom_id='play:pbta', row=4)
+    async def pbta_panel(self, interaction, button):
+        await pbta.open_panel(interaction)
+
+
     @discord.ui.button(label='每日塔羅', custom_id='play:tarot', row=4)
     async def tarot(self, interaction, button):
         await slash_tarot.callback(interaction)
@@ -9743,6 +9760,10 @@ def is_valid_table_name(name: str) -> bool:
 async def on_ready():
     if not getattr(bot, '_party_registered', False):
         bot.party_client = player_store.live.database.client if player_store else table_manager.client
+        bot.pbta_is_gm = is_gm
+        bot.pbta_roller = pbta_check
+        bot.pbta_can_post = can_post
+        bot.add_view(pbta.Launch())
         bot.add_view(party_poll.Board())
         bot.add_view(party_poll.Launch())
         bot._party_registered = True
@@ -9899,13 +9920,6 @@ async def on_message(message):
         args = cc_match.group(2) or ""
         fake_cmd = f".{cmd_part} {args}".strip()
         await handle_dot_command(message, fake_cmd[1:])
-        return
-
-    p_match = re.match(r'^\.p(?:\s+(2d6[+-]?\d*)?(?:\s+(.*))?)?$', clean_content, re.I)
-    if p_match:
-        dice_part = p_match.group(1) if p_match.group(1) else "2d6"
-        move_name = p_match.group(2) if p_match.group(2) else ""
-        await handle_pbta_roll(message, f"{dice_part} {move_name}".strip(), 'channel')
         return
 
     if content.startswith('.'):

@@ -79,7 +79,7 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands(self):
         tree = bot.bot.tree
         commands = {c.name: c.to_dict(tree) for c in tree.get_commands()}
-        self.assertEqual(set(commands), {'選單','常用技能','角色卡','擲骰','檢定','理智','查指令','gm','隨機','約團','每日塔羅','每日占卜'})
+        self.assertEqual(set(commands), {'選單','常用技能','角色卡','擲骰','檢定','理智','查指令','gm','隨機','約團','每日塔羅','每日占卜','pbta'})
         self.assertTrue(commands['檢定']['options'][0]['autocomplete'])
         self.assertTrue(all(c.guild_only for c in tree.get_commands()))
         with patch.object(tree, 'fetch_commands', AsyncMock(return_value=[])), \
