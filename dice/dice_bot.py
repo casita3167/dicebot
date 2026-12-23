@@ -9584,6 +9584,46 @@ async def sync_play_commands():
         print(f'斜線指令同步失敗，仍可標註骰娘開啟選單：{error}')
 
 
+def draw_options(raw):
+    return re.findall(r'[^\s,，、]+', raw)
+
+
+def draw_embed(options, user):
+    if len(options) < 2:
+        return discord.Embed(title='請提供至少兩個選項', color=0xe8a143,
+                             description='例如 `隨機 小花 小明 小白` 或 `隨機 1 5 7 3 9`')
+    winner = random.choice(options)
+    embed = discord.Embed(title='🎲 隨機抽取', description=discord.utils.escape_markdown(winner)[:4096],
+                          color=0x247B73)
+    embed.set_footer(text=f'{user.display_name} ｜ 從 {len(options)} 個選項抽出 1 個')
+    return embed
+
+
+async def draw_interaction(ctx, raw):
+    if not can_post(ctx):
+        await ctx.response.send_message('你沒有在這裡發言的權限。', ephemeral=True)
+        return
+    options = draw_options(raw)
+    await ctx.response.send_message(embed=draw_embed(options, ctx.user), ephemeral=len(options) < 2,
+                                    allowed_mentions=discord.AllowedMentions.none())
+
+
+class DrawForm(discord.ui.Modal, title='隨機抽取一項（公開結果）'):
+    options = discord.ui.TextInput(label='選項請用空格、逗號或換行分開',
+                                   placeholder='小花 小明 小白', max_length=2000,
+                                   style=discord.TextStyle.paragraph)
+
+    async def on_submit(self, interaction):
+        await draw_interaction(interaction, self.options.value)
+
+
+@bot.tree.command(name='隨機', description='從指定的數字或名字中隨機抽一個，公開結果')
+@discord.app_commands.guild_only()
+@discord.app_commands.describe(選項='用空格或逗號分隔，例如 小花 小明 小白')
+async def slash_draw(interaction: discord.Interaction, 選項: discord.app_commands.Range[str, 1, 2000]):
+    await draw_interaction(interaction, 選項)
+
+
 class PlayMenu(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -9614,6 +9654,10 @@ class PlayMenu(discord.ui.View):
         embed, view = render_help(help_default_key())
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
+
+    @discord.ui.button(label='隨機抽取', custom_id='play:draw', row=0)
+    async def draw(self, interaction, button):
+        await interaction.response.send_modal(DrawForm())
 
     @discord.ui.button(label='常用技能', custom_id='play:skills', row=0)
     async def skills(self, interaction, button):
@@ -9710,6 +9754,12 @@ async def on_message(message):
 
     if message.guild and menu_request(content, getattr(bot.user, 'id', None)):
         await send_play_menu(message)
+        return
+
+    draw = re.fullmatch(r'\.?隨機(?:\s+([\s\S]*))?', content)
+    if message.guild and draw:
+        await message.channel.send(embed=draw_embed(draw_options(draw[1] or ''), message.author),
+                                   allowed_mentions=discord.AllowedMentions.none())
         return
 
     # 角色卡等待貼上狀態：.pc set 之後，同頻道同一人下一則「非指令」訊息會被當成角色卡文字解析，

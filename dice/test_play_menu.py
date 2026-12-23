@@ -79,7 +79,7 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands(self):
         tree = bot.bot.tree
         commands = {c.name: c.to_dict(tree) for c in tree.get_commands()}
-        self.assertEqual(set(commands), {'選單','常用技能','角色卡','擲骰','檢定','理智','查指令','gm'})
+        self.assertEqual(set(commands), {'選單','常用技能','角色卡','擲骰','檢定','理智','查指令','gm','隨機'})
         self.assertTrue(commands['檢定']['options'][0]['autocomplete'])
         self.assertTrue(all(c.guild_only for c in tree.get_commands()))
         with patch.object(tree, 'fetch_commands', AsyncMock(return_value=[])), \
@@ -129,3 +129,38 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         await bot.run_quick(ctx, 'san', ['1','1',''])
         ctx.original_response.assert_not_awaited()
         self.assertTrue(ctx.response.send_message.await_args.kwargs['ephemeral'])
+
+    async def test_direct_draw(self):
+        for text, expected in [('隨機 1 5 7 3 9', ['1','5','7','3','9']),
+                               ('隨機 小花 小明 小白', ['小花','小明','小白']),
+                               ('.隨機　01，02、03, 04\n04', ['01','02','03','04','04'])]:
+            ctx = interaction(3)
+            ctx.user.bot = False
+            ctx.channel.send = AsyncMock()
+            with patch.object(bot.random, 'choice', return_value=expected[-1]) as pick:
+                await bot.on_message(NS(author=ctx.user, guild=ctx.guild, channel=ctx.channel, content=text))
+                pick.assert_called_once_with(expected)
+                self.assertEqual(ctx.channel.send.await_args.kwargs['embed'].description, expected[-1])
+
+    async def test_draw_inputs(self):
+        for raw in ('', '小花', ' ， 、 '):
+            ctx = interaction(1)
+            with patch.object(bot.random, 'choice') as pick:
+                await bot.draw_interaction(ctx, raw)
+                pick.assert_not_called()
+                self.assertTrue(ctx.response.send_message.await_args.kwargs['ephemeral'])
+        ctx = interaction(2)
+        form = bot.DrawForm()
+        form.options._value = '小花 小明'
+        await form.on_submit(ctx)
+        self.assertFalse(ctx.response.send_message.await_args.kwargs['ephemeral'])
+        self.assertIn(ctx.response.send_message.await_args.kwargs['embed'].description, ['小花','小明'])
+
+    async def test_normal_chat(self):
+        ctx = interaction(3)
+        ctx.user.bot = False
+        ctx.channel.send = AsyncMock()
+        with patch.object(bot.bot, 'process_commands', AsyncMock()):
+            for text in ('隨機應變', '今天隨機抽人'):
+                await bot.on_message(NS(author=ctx.user, guild=ctx.guild, channel=ctx.channel, content=text))
+        ctx.channel.send.assert_not_awaited()
