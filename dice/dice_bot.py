@@ -9130,7 +9130,7 @@ async def handle_dot_command(message, cmd):
 #
 # 分類順序就是檔案裡的順序；`.help` 預設顯示第一個分類。
 # 新增／刪除／重新排序分類都只要改這個檔案，程式不用改。
-HELP_FILE = os.getenv('DICE_BOT_HELP_FILE', 'help.md')
+HELP_FILE = os.getenv('DICE_BOT_HELP_FILE', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'help.md'))
 HELP_SECTION_RE = re.compile(r'^##[ \t]+(.+?)[ \t]*$', re.M)
 HELP_MORE_SEPARATOR = '--- 更多 ---'
 HELP_EMBED_LIMIT = 4000   # Discord embed description 上限 4096，留一點給程式碼區塊的符號
@@ -9325,7 +9325,7 @@ def quick_args(kind, values):
     if kind == 'skill':
         name, value, bonus = values
         name, value, bonus = name.strip(), value.strip(), bonus.strip() or '0'
-        if not name or name.isdigit() or re.search(r'[\s,，@]', name) or (value and not re.fullmatch('[0-9]{1,3}', value)):
+        if not name or len(name) > 30 or name.isdigit() or re.search(r'[\s,，@]', name) or (value and not re.fullmatch('[0-9]{1,3}', value)):
             raise ValueError('請填一個技能名稱，例如「偵查」。技能值請填數字或留空。')
         if bonus not in ('0', '1', '+1', '2', '+2', '-1', '-2'):
             raise ValueError('獎勵骰填 1 或 2，懲罰骰填 -1 或 -2，普通檢定留空。')
@@ -9356,29 +9356,204 @@ class QuickRoll(discord.ui.Modal):
                           max_length=30, required=i == 0 or (i == 1 and kind != 'skill')))
 
     async def on_submit(self, interaction):
+        await run_quick(interaction, self.kind, [item.value for item in self.children])
+
+
+def can_post(interaction):
+    perms = interaction.permissions
+    return perms.send_messages_in_threads if isinstance(interaction.channel, discord.Thread) else perms.send_messages
+
+
+async def run_quick(interaction, kind, values, expected=None):
+    try:
+        args = quick_args(kind, values)
+    except ValueError as error:
+        await interaction.response.send_message(str(error), ephemeral=True)
+        return
+    if not can_post(interaction):
+        await interaction.response.send_message('你沒有在這裡發言的權限。', ephemeral=True)
+        return
+    # 每次擲骰都有自己的公開訊息，成長紀錄可直接跳回結果。
+    msg = _InteractionMessageShim(interaction)
+    await interaction.response.send_message('擲骰中…')
+    msg.roll_response = await interaction.original_response()
+    msg.jump_url = msg.roll_response.jump_url
+    if expected is not None:
+        alias, lookup = active_skills(interaction)
+        if (alias, lookup.get(values[0])) != expected:
+            await msg.roll_response.edit(content='角色卡有變動，已取消檢定。請重新開啟常用技能。')
+            return
+    if kind == 'skill':
+        await handle_coc_roll(msg, args[0], 'channel', bonus_dice=args[1])
+    elif kind == 'san':
+        await handle_sc_roll(msg, args, 'channel')
+    else:
+        result = parse_dice_expression(args)
+        note = maybe_capture_init_roll(msg, 'channel', result.total)
+        await send_result(msg, result.format() + (note or ''), title='🎲 擲骰結果')
+
+
+def active_skills(ctx):
+    gid, uid = ctx.guild.id, ctx.user.id
+    alias = pc_active_manager.get_active(gid, ctx.channel.id, uid)
+    card = pc_card_manager.get_card(gid, uid, alias) if alias else None
+    return alias, build_pc_skill_lookup(card) if card else {}
+
+
+def skill_names(lookup, query=''):
+    priority = ('偵查', '聆聽', '圖書館使用', '心理學', '閃避', '鬥毆', '幸運', '智力', '敏捷')
+    names = dict.fromkeys((*priority, *lookup))
+    return [n for n in names if n in lookup and query.casefold() in n.casefold()
+            and len(n) <= 30 and not re.search(r'[\s,，@]', n)
+            and n not in ('SAN', 'san', 'luk', 'LUK')]
+
+
+class SkillButton(discord.ui.Button):
+    def __init__(self, alias, name, value):
+        super().__init__(label=f'{name} {value}%')
+        self.alias, self.name, self.value = alias, name, value
+
+    async def callback(self, interaction):
+        alias, lookup = active_skills(interaction)
+        if alias != self.alias or lookup.get(self.name) != self.value:
+            await interaction.response.send_message('角色卡有變動，請重新開啟常用技能。', ephemeral=True)
+            return
+        await run_quick(interaction, 'skill', [self.name, '', ''], expected=(alias, self.value))
+
+
+async def show_skills(ctx):
+    alias, lookup = active_skills(ctx)
+    names = skill_names(lookup)
+    if not names:
+        await ctx.response.send_message('請先建立並啟用有技能的角色卡。', view=PCMainPanelView(), ephemeral=True)
+        return
+    view = discord.ui.View(timeout=300)
+    for name in names[:15]:
+        view.add_item(SkillButton(alias, name, lookup[name]))
+    await ctx.response.send_message(f'**{alias}** ｜ 點一下就會公開檢定。其他技能可用 /檢定 搜尋。',
+                                    view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def gm_access(ctx):
+    if is_gm(ctx.guild.id, ctx.channel.id, ctx.user.id):
+        return True
+    await ctx.response.send_message('只有本頻道的 GM 可以使用。尚未登記 GM 時，可輸入 `.drgm addgm` 登記自己。', ephemeral=True)
+    return False
+
+
+class GMTools(discord.ui.View):
+    async def interaction_check(self, interaction):
+        return await gm_access(interaction)
+
+    async def publish(self, ctx, handler, cmd):
+        if not can_post(ctx):
+            await ctx.response.send_message('你沒有在這裡發言的權限。', ephemeral=True)
+            return
+        await ctx.response.defer(ephemeral=True, thinking=True)
         try:
-            args = quick_args(self.kind, [item.value for item in self.children])
-        except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
+            await handler(_InteractionMessageShim(ctx), cmd, cmd)
+        except discord.Forbidden:
+            await ctx.edit_original_response(content='無法發布面板，請確認骰娘在這裡有發言及嵌入連結的權限。')
             return
-        perms = interaction.permissions
-        allowed = perms.send_messages_in_threads if isinstance(interaction.channel, discord.Thread) else perms.send_messages
-        if not allowed:
-            await interaction.response.send_message('你沒有在這裡發言的權限。', ephemeral=True)
-            return
-        # 每次擲骰都有自己的公開訊息，成長紀錄可直接跳回結果。
-        msg = _InteractionMessageShim(interaction)
-        await interaction.response.send_message('擲骰中…')
-        msg.roll_response = await interaction.original_response()
-        msg.jump_url = msg.roll_response.jump_url
-        if self.kind == 'skill':
-            await handle_coc_roll(msg, args[0], 'channel', bonus_dice=args[1])
-        elif self.kind == 'san':
-            await handle_sc_roll(msg, args, 'channel')
+        await ctx.edit_original_response(content='已將面板貼到頻道。')
+
+    @discord.ui.button(label='發布先攻面板', style=discord.ButtonStyle.primary)
+    async def init_panel(self, interaction, button):
+        await self.publish(interaction, _dot_init, 'init')
+
+    @discord.ui.button(label='發布追逐面板', style=discord.ButtonStyle.primary)
+    async def chase_panel(self, interaction, button):
+        await self.publish(interaction, _dot_chase, 'chase')
+
+    @discord.ui.button(label='NPC 管理')
+    async def npc_panel(self, interaction, button):
+        await interaction.response.send_message('選擇 NPC 卡操作。', view=NpcFormView(interaction.guild.id), ephemeral=True)
+
+    @discord.ui.button(label='代管角色卡')
+    async def pc_panel(self, interaction, button):
+        await interaction.response.send_message('選擇要代管的玩家。', view=GMPCTargetSelectView(), ephemeral=True)
+
+
+async def show_gm(ctx):
+    if await gm_access(ctx):
+        await ctx.response.send_message('**GM 面板** ｜ 發布先攻或追逐面板會取代頻道裡同類的舊面板。',
+                                        view=GMTools(timeout=300), ephemeral=True)
+
+
+@bot.tree.command(name='選單', description='開啟只有自己看得到的跑團選單')
+@discord.app_commands.guild_only()
+async def slash_menu(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=play_embed(), view=PlayMenu(), ephemeral=True)
+
+
+@bot.tree.command(name='擲骰', description='公開擲骰，填寫顆數、面數和修正值')
+@discord.app_commands.guild_only()
+async def slash_dice(interaction: discord.Interaction):
+    await interaction.response.send_modal(QuickRoll('dice'))
+
+
+@bot.tree.command(name='理智', description='公開理智檢定，留空目前 SAN 會更新角色卡')
+@discord.app_commands.guild_only()
+async def slash_san(interaction: discord.Interaction):
+    await interaction.response.send_modal(QuickRoll('san'))
+
+
+@bot.tree.command(name='檢定', description='公開技能檢定，可從啟用中的角色卡搜尋技能')
+@discord.app_commands.guild_only()
+@discord.app_commands.describe(技能='輸入名稱或選擇建議', 技能值='留空使用角色卡', 獎懲骰='正數為獎勵，負數為懲罰')
+async def slash_skill(interaction: discord.Interaction, 技能: str,
+                      技能值: discord.app_commands.Range[int, 0, 999] = None,
+                      獎懲骰: discord.app_commands.Range[int, -2, 2] = 0):
+    await run_quick(interaction, 'skill', [技能, '' if 技能值 is None else str(技能值), str(獎懲骰)])
+
+
+@slash_skill.autocomplete('技能')
+async def suggest_skills(interaction: discord.Interaction, current: str):
+    _, lookup = active_skills(interaction)
+    return [discord.app_commands.Choice(name=f'{n}（{lookup[n]}%）', value=n)
+            for n in skill_names(lookup, current)[:25]]
+
+
+@bot.tree.command(name='常用技能', description='從角色卡選擇技能，點一下公開檢定')
+@discord.app_commands.guild_only()
+async def slash_shortcuts(interaction: discord.Interaction):
+    await show_skills(interaction)
+
+
+@bot.tree.command(name='角色卡', description='建立、啟用、查看或編輯自己的角色卡')
+@discord.app_commands.guild_only()
+async def slash_pc(interaction: discord.Interaction):
+    await interaction.response.send_message('請選擇角色卡操作。', view=PCMainPanelView(), ephemeral=True)
+
+
+@bot.tree.command(name='查指令', description='用關鍵字搜尋說明，只有你看得到結果')
+@discord.app_commands.guild_only()
+async def slash_search(interaction: discord.Interaction, 關鍵字: str):
+    await interaction.response.send_message(embed=discord.Embed(title='指令速查', description=search_guide(關鍵字)), ephemeral=True)
+
+
+@bot.tree.command(name='gm', description='本頻道 GM 專用，管理先攻、追逐、NPC 和玩家角色卡')
+@discord.app_commands.guild_only()
+async def slash_gm(interaction: discord.Interaction):
+    await show_gm(interaction)
+
+
+async def sync_play_commands():
+    if getattr(bot, '_play_synced', False):
+        return
+    try:
+        existing = await bot.tree.fetch_commands()
+        local = {cmd.name for cmd in bot.tree.get_commands()}
+        # 全域 sync 會移除未列出的指令，遇到其他服務註冊的指令時只逐筆新增或更新。
+        if any(c.name not in local or c.type != discord.AppCommandType.chat_input for c in existing):
+            for command in bot.tree.get_commands():
+                await bot.http.upsert_global_command(bot.application_id, command.to_dict(bot.tree))
         else:
-            result = parse_dice_expression(args)
-            note = maybe_capture_init_roll(msg, 'channel', result.total)
-            await send_result(msg, result.format() + (note or ''), title='🎲 擲骰結果')
+            await bot.tree.sync()
+        bot._play_synced = True
+        print(f'已同步 {len(local)} 個斜線指令')
+    except (discord.HTTPException, discord.app_commands.AppCommandError) as error:
+        print(f'斜線指令同步失敗，仍可標註骰娘開啟選單：{error}')
 
 
 class PlayMenu(discord.ui.View):
@@ -9412,13 +9587,26 @@ class PlayMenu(discord.ui.View):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
-async def send_play_menu(message):
+    @discord.ui.button(label='常用技能', custom_id='play:skills', row=0)
+    async def skills(self, interaction, button):
+        await show_skills(interaction)
+
+    @discord.ui.button(label='GM 面板', custom_id='play:gm', row=1)
+    async def gm(self, interaction, button):
+        await show_gm(interaction)
+
+
+def play_embed():
     embed = discord.Embed(title='D!ce ｜ 跑團選單', color=0x247B73, description=(
         '第一次玩？從 **我的角色卡** 建立並啟用角色。也可以直接擲骰。\n'
         '擲骰和檢定結果會公開。理智檢定若留空目前 SAN，會更新角色卡。\n\n'
         '想找先攻、暗骰或成長？按 **查指令**，輸入關鍵字。'))
     embed.set_footer(text='單獨 @ 我就能開啟選單，也可以把這則訊息釘選起來。')
-    await message.channel.send(embed=embed, view=PlayMenu())
+    return embed
+
+
+async def send_play_menu(message):
+    await message.channel.send(embed=play_embed(), view=PlayMenu())
 
 
 class HelpView(PlayMenu):
@@ -9484,6 +9672,7 @@ async def on_ready():
         bot.add_view(HelpView())
         bot._help_view_registered = True
     print(f'✅ 已登入：{bot.user}')
+    await sync_play_commands()
 
 @bot.event
 async def on_message(message):

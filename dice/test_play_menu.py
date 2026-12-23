@@ -75,3 +75,57 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
             await submit('san', ['1', '1', ''], uid=9)
             save.assert_called_once_with(1, 9, 'A', {'san_cur': 54})
             active.assert_called_once_with(1, 2, 9)
+
+    async def test_commands(self):
+        tree = bot.bot.tree
+        commands = {c.name: c.to_dict(tree) for c in tree.get_commands()}
+        self.assertEqual(set(commands), {'選單','常用技能','角色卡','擲骰','檢定','理智','查指令','gm'})
+        self.assertTrue(commands['檢定']['options'][0]['autocomplete'])
+        self.assertTrue(all(c.guild_only for c in tree.get_commands()))
+        with patch.object(tree, 'fetch_commands', AsyncMock(return_value=[])), \
+             patch.object(tree, 'sync', AsyncMock()) as sync, \
+             patch.object(bot.bot, '_play_synced', False, create=True):
+            await bot.sync_play_commands()
+            await bot.sync_play_commands()
+            sync.assert_awaited_once()
+
+    async def test_gm_permissions(self):
+        ctx = interaction(7)
+        with patch.object(bot, 'is_gm', return_value=False):
+            await bot.show_gm(ctx)
+            self.assertNotIn('view', ctx.response.send_message.await_args.kwargs)
+            self.assertFalse(await bot.GMTools().interaction_check(ctx))
+        with patch.object(bot, 'is_gm', return_value=True):
+            await bot.show_gm(ctx)
+            self.assertIsInstance(ctx.response.send_message.await_args.kwargs['view'], bot.GMTools)
+            self.assertTrue(ctx.response.send_message.await_args.kwargs['ephemeral'])
+
+    async def test_autocomplete(self):
+        ctx = interaction(42)
+        skills = [('技能'+str(i), 35) for i in range(50)] + [('偵查', 70)]
+        with patch.object(bot.pc_active_manager, 'get_active', return_value='A') as active, \
+             patch.object(bot.pc_card_manager, 'get_card', return_value={'skills':skills}) as get:
+            self.assertEqual(len(await bot.suggest_skills(ctx, '')), 25)
+            self.assertEqual((await bot.suggest_skills(ctx, '偵'))[0].value, '偵查')
+            active.assert_called_with(1, 2, 42)
+            get.assert_called_with(1, 42, 'A')
+            await bot.show_skills(ctx)
+            view = ctx.response.send_message.await_args.kwargs['view']
+            self.assertEqual(len(view.children), 15)
+            self.assertEqual(view.children[0].name, '偵查')
+            await view.children[0].callback(ctx)
+            self.assertIn('偵查', ctx.original_response.return_value.edit.await_args.kwargs['embed'].description)
+
+    async def test_changed_card(self):
+        ctx = interaction(4)
+        with patch.object(bot, 'active_skills', return_value=('B', {'偵查':70})):
+            await bot.SkillButton('A', '偵查', 70).callback(ctx)
+            ctx.original_response.assert_not_awaited()
+            self.assertTrue(ctx.response.send_message.await_args.kwargs['ephemeral'])
+
+    async def test_read_only(self):
+        ctx = interaction(7)
+        ctx.permissions.send_messages = False
+        await bot.run_quick(ctx, 'san', ['1','1',''])
+        ctx.original_response.assert_not_awaited()
+        self.assertTrue(ctx.response.send_message.await_args.kwargs['ephemeral'])
