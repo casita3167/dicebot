@@ -18,6 +18,8 @@
 """
 import discord
 from discord.ext import commands
+import party_poll
+import daily_tarot
 import re
 import random
 import json
@@ -9624,7 +9626,34 @@ async def slash_draw(interaction: discord.Interaction, 選項: discord.app_comma
     await draw_interaction(interaction, 選項)
 
 
+@bot.tree.command(name='約團', description='發起約團，讓大家勾選時段及認領 GM')
+@discord.app_commands.guild_only()
+async def slash_party(interaction: discord.Interaction):
+    await interaction.response.send_modal(party_poll.CreatePoll())
+
+
+@bot.tree.command(name='每日塔羅', description='抽今天的塔羅牌，只有自己看得到')
+@discord.app_commands.guild_only()
+async def slash_tarot(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=daily_tarot.draw(interaction.user.id), ephemeral=True)
+
+
+@bot.tree.command(name='每日占卜', description='查看今天的私人塔羅牌，結果和每日塔羅相同')
+@discord.app_commands.guild_only()
+async def slash_fortune(interaction: discord.Interaction):
+    await slash_tarot.callback(interaction)
+
+
 class PlayMenu(discord.ui.View):
+    @discord.ui.button(label='每日塔羅', custom_id='play:tarot', row=4)
+    async def tarot(self, interaction, button):
+        await slash_tarot.callback(interaction)
+
+
+    @discord.ui.button(label='約團', custom_id='play:party', row=1)
+    async def party(self, interaction, button):
+        await interaction.response.send_modal(party_poll.CreatePoll())
+
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -9712,6 +9741,11 @@ def is_valid_table_name(name: str) -> bool:
 
 @bot.event
 async def on_ready():
+    if not getattr(bot, '_party_registered', False):
+        bot.party_client = player_store.live.database.client if player_store else table_manager.client
+        bot.add_view(party_poll.Board())
+        bot.add_view(party_poll.Launch())
+        bot._party_registered = True
     # 註冊 persistent view：`.init` 面板的按鈕永不失效，連 bot 重啟前發出的舊面板都能繼續按
     # （on_ready 可能因斷線重連被觸發多次，用旗標確保只註冊一次）
     if not getattr(bot, '_init_panel_view_registered', False):
@@ -9751,6 +9785,16 @@ async def on_message(message):
     if message.author.bot:
         return
     content = message.content.strip()
+
+    if message.guild and content in ('每日塔羅', '每日占卜', '.每日塔羅', '.每日占卜'):
+        embed = daily_tarot.draw(message.author.id)
+        embed.set_author(name=message.author.display_name)
+        await message.channel.send(embed=embed)
+        return
+
+    if message.guild and content in ('約團', '.約團'):
+        await message.channel.send('按下方按鈕，填寫團名、日期和需要的玩家人數。', view=party_poll.Launch())
+        return
 
     if message.guild and menu_request(content, getattr(bot.user, 'id', None)):
         await send_play_menu(message)
