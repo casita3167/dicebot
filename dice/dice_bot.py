@@ -710,7 +710,7 @@ async def development_check(message, args):
 # ---------- JSON 持久化基底類別 ----------
 # Only opt in after a verified import of the live server files.
 player_store = None
-if __name__ == '__main__' and (os.getenv('PLAYER_STORAGE') == 'mongo' or
+if __name__ == '__main__' and (os.getenv('PLAYER_STORAGE', 'mongo') == 'mongo' or
                                os.path.isfile('player-import.txt') or os.path.isfile('player-storage-status.txt')):
     from player_storage import start_players, FILES
     player_store = start_players(os.getenv('MONGO_URI'), os.path.dirname(__file__), os.getcwd())

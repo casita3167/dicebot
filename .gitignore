@@ -1,0 +1,9 @@
+# Player data and local server recovery files
+pc_card_data.json
+pc_active_data.json
+growth_data.json
+player-import.txt
+player-storage-status.*
+archive-*.tar.gz
+.env
+__pycache__/
