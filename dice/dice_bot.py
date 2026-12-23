@@ -708,6 +708,14 @@ async def development_check(message, args):
     await message.channel.send(embed=embed)
 
 # ---------- JSON 持久化基底類別 ----------
+# Only opt in after a verified import of the live server files.
+player_store = None
+if __name__ == '__main__' and (os.getenv('PLAYER_STORAGE') == 'mongo' or
+                               os.path.isfile('player-import.txt') or os.path.isfile('player-storage-status.txt')):
+    from player_storage import start_players, FILES
+    player_store = start_players(os.getenv('MONGO_URI'), os.path.dirname(__file__), os.getcwd())
+
+
 class JsonStore:
     """簡易 JSON 檔案持久化基底類別，統一讀寫與錯誤處理邏輯。
     子類別可覆寫 _default_data()／_decode(raw)／_encode() 來客製化資料結構。
@@ -715,6 +723,7 @@ class JsonStore:
     啟動失敗；這裡統一補上跟 CritRangeManager／ActiveGMManager 一致的容錯行為。）
     """
     def __init__(self, filename):
+        self.remote = player_store if player_store and filename in FILES else None
         self.filename = filename
         self.data = self._default_data()
         self.load()
@@ -729,6 +738,10 @@ class JsonStore:
         return self.data
 
     def load(self):
+        if self.remote:
+            from copy import deepcopy
+            self.data = deepcopy(self.remote.data[self.filename])
+            return
         if not os.path.exists(self.filename):
             return
         try:
@@ -740,6 +753,21 @@ class JsonStore:
             self.data = self._default_data()
 
     def save(self):
+        if self.remote:
+            try:
+                from copy import deepcopy
+                self.remote.write({**self.remote.data, self.filename: deepcopy(self._encode())})
+            except Exception:
+                # Reload committed state after a failed or uncertain write.
+                try:
+                    self.remote.load()
+                    for manager in (pc_card_manager, pc_active_manager, growth_manager):
+                        manager.load()
+                except Exception:
+                    print('無法驗證資料庫狀態，停止服務以防覆寫。', flush=True)
+                    raise SystemExit(1) from None
+                raise RuntimeError('玩家資料寫入失敗，已重新載入。') from None
+            return
         with open(self.filename, 'w', encoding='utf-8') as f:
             json.dump(self._encode(), f, ensure_ascii=False, indent=2)
 
