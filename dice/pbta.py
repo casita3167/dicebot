@@ -69,7 +69,7 @@ def totals(card):
     return [base + bonus for base, bonus in zip(card['values'], card.get('bonus', [0] * len(card['values'])))]
 
 
-async def change_points(ctx, config, uid, card, *, grant=None, stat=None, refund=False):
+async def change_points(ctx, config, uid, card, *, grant=None, stat=None, refund=False, reward=None):
     """Compare-and-set the exact card version shown in the private panel."""
     if not card:
         raise ValueError('這位玩家尚未在本頻道建立角色。')
@@ -77,12 +77,19 @@ async def change_points(ctx, config, uid, card, *, grant=None, stat=None, refund
         raise ValueError('規則已更新，請重新開啟面板。')
     points = card.get('points', 0)
     bonus = list(card.get('bonus', [0] * len(config['stats'])))
-    if grant is not None:
+    if reward is not None:
+        if uid != ctx.user.id or points < 1:
+            raise ValueError('目前沒有可用的升級次數。')
+        if not reward.strip() or len(reward) > 80 or '@' in reward:
+            raise ValueError('請選擇規則允許的獎勵。')
+        points -= 1
+        event = '取得「' + reward + '」'
+    elif grant is not None:
         check_gm(ctx)
         if not grant or abs(grant) > 99 or points + grant < 0:
-            raise ValueError('每次可發放或收回 1～99 點，不能超過尚未使用的點數。')
+            raise ValueError('每次可修正 1～99 次，不能扣除已用掉的次數。')
         points += grant
-        event = f'GM 調整點數 {grant:+d}'
+        event = f'GM 修正升級次數 {grant:+d}'
     else:
         if stat not in config['stats']:
             raise ValueError('請選擇有效的屬性。')
@@ -96,9 +103,9 @@ async def change_points(ctx, config, uid, card, *, grant=None, stat=None, refund
             event = f'GM 退回「{stat}」1 點'
         else:
             if uid != ctx.user.id or points < 1:
-                raise ValueError('只能使用自己的剩餘點數。')
+                raise ValueError('只能使用自己尚未用掉的升級次數。')
             if config.get('cap') is not None and totals(card)[i] >= config['cap']:
-                raise ValueError('這項屬性已達升級上限，未扣點。')
+                raise ValueError('這項屬性已達上限，未扣除升級次數。')
             points -= 1
             bonus[i] += 1
             event = f'{stat} +1（目前 {card["values"][i]+bonus[i]:+d}）'
@@ -108,11 +115,14 @@ async def change_points(ctx, config, uid, card, *, grant=None, stat=None, refund
     query = {'_id': key, 'version': card.get('version')}
     changes = {'points': points, 'bonus': bonus, 'version': uuid4().hex}
     entry = {'by': str(ctx.user.id), 'event': event, 'remaining': points}
+    push = {'advances': {'$each': [entry], '$slice': -30}}
+    if reward is not None:
+        push['rewards'] = reward
     result = await asyncio.to_thread(database(ctx).pbta_characters.update_one, query,
-        {'$set': changes, '$push': {'advances': {'$each': [entry], '$slice': -30}}})
+        {'$set': changes, '$push': push})
     if not result.matched_count:
-        raise ValueError('角色已更新，這次沒有扣點或發點。請重新開啟面板。')
-    return f"{card['name']} ｜ {event}，剩餘 {points} 點。"
+        raise ValueError('角色已更新，這次未更動升級次數。請重新開啟面板。')
+    return f"{card['name']} ｜ {event}，剩餘 {points} 次升級。"
 
 
 class PointsView(discord.ui.View):
@@ -146,7 +156,7 @@ class ConfirmPoint(PointsView):
 
     @discord.ui.button(label='取消')
     async def cancel(self, ctx, button):
-        await ctx.response.edit_message(content='已取消，點數不變。', view=None, embed=None)
+        await ctx.response.edit_message(content='已取消，升級次數不變。', view=None, embed=None)
         self.stop()
 
 
@@ -162,19 +172,19 @@ class ChooseStat(discord.ui.Select):
             options.append(discord.SelectOption(label=f'{stat}　{value:+d} → {value + (-1 if refund else 1):+d}', value=stat))
         if not options:
             raise ValueError('所有屬性都已達升級上限。')
-        super().__init__(placeholder='退回 1 點至玩家可用點數' if refund else '選擇要提升的屬性', options=options)
+        super().__init__(placeholder='取消一次屬性加成，退回 1 次升級' if refund else '選擇要提升的屬性', options=options)
 
     async def callback(self, ctx):
         stat = self.values[0]
         old = totals(self.card)[self.config['stats'].index(stat)]
         diff = -1 if self.refund else 1
-        text = f"{self.card['name']} ｜ {stat}　{old:+d} → {old+diff:+d}，確認後剩餘 {self.card.get('points',0)-diff} 點。"
+        text = f"{self.card['name']} ｜ {stat}　{old:+d} → {old+diff:+d}，確認後剩餘 {self.card.get('points',0)-diff} 次升級。"
         await ctx.response.edit_message(content=text, embed=None,
             view=ConfirmPoint(self.config, self.uid, self.card, stat=stat, refund=self.refund))
 
 
-class GrantForm(discord.ui.Modal, title='調整未使用的升級點'):
-    amount = discord.ui.TextInput(label='發放填正數，收回填負數', placeholder='例如 2 或 -1', max_length=3)
+class GrantForm(discord.ui.Modal, title='修正可用升級次數'):
+    amount = discord.ui.TextInput(label='增加填正數，減少填負數', placeholder='例如 2 或 -1', max_length=3)
 
     def __init__(self, config, uid, card):
         super().__init__(timeout=180)
@@ -188,9 +198,9 @@ class GrantForm(discord.ui.Modal, title='調整未使用的升級點'):
         value = int(raw)
         before = self.card.get('points',0)
         if before + value < 0:
-            await ctx.response.send_message(f'最多可收回 {before} 點。', ephemeral=True)
+            await ctx.response.send_message(f'最多可扣除 {before} 次。', ephemeral=True)
             return
-        await ctx.response.edit_message(content=f"{self.card['name']} ｜ 可用點數 {before} → {before+value}，確定調整嗎？",
+        await ctx.response.edit_message(content=f"{self.card['name']} ｜ 可用次數 {before} → {before+value}，確定調整嗎？",
             embed=None, view=ConfirmPoint(self.config, self.uid, self.card, grant=value))
 
 
@@ -201,7 +211,7 @@ class ManagePoints(PointsView):
         if any(card.get('bonus', [])):
             self.add_item(ChooseStat(config, uid, card, True))
 
-    @discord.ui.button(label='發放／收回點數', style=discord.ButtonStyle.primary)
+    @discord.ui.button(label='修正升級次數', style=discord.ButtonStyle.primary)
     async def grant(self, ctx, button):
         check_gm(ctx)
         await ctx.response.send_modal(GrantForm(self.config, self.uid, self.card))
@@ -219,7 +229,7 @@ class ChoosePlayer(discord.ui.UserSelect):
         card = await get_card(ctx, self.config, player.id)
         if not card:
             raise ValueError('這位玩家尚未在本頻道建立角色。')
-        await ctx.edit_original_response(content=f'管理 {player.display_name} 的升級點', embed=overview(self.config, card),
+        await ctx.edit_original_response(content=f'管理 {player.display_name} 的升級次數', embed=overview(self.config, card),
             view=ManagePoints(self.config, player.id, card))
 
 
@@ -255,7 +265,7 @@ def resolve(config, card, action, roller):
         text += f"\n**{('10+', '7～9', '6-')[tier]}**　{move['outcomes'][tier]}"
     else:
         text += f'\n**{result}**'
-    return discord.Embed(title=title, description=text, color=(0x288666, 0xC78323, 0xAD5151)[tier])
+    return discord.Embed(title=title, description=text, color=(0x288666, 0xC78323, 0xAD5151)[tier]), tier
 
 
 def scope(ctx):
@@ -301,12 +311,46 @@ async def save_config(ctx, old, data):
         raise ValueError('規則剛被更新，請重新開啟面板。')
 
 
+async def record_failure(ctx, cfg, uid, card):
+    """One credit per Discord message/interaction. Retry competing updates without rerolling."""
+    db = database(ctx).pbta_characters
+    source = str(ctx.id)
+    threshold = cfg.get('threshold', 0)
+    if not threshold:
+        return '未啟用失敗補償。'
+    for _ in range(6):
+        if source in card.get('credited', []):
+            return '這次檢定已記錄，不重複累積。'
+        gained, rest = divmod(card.get('xp', 0) + 1, threshold)
+        patch = {'$set': {'xp': rest, 'version': uuid4().hex},
+                 '$push': {'credited': {'$each': [source], '$slice': -100}}}
+        if gained:
+            patch['$inc'] = {'points': gained}
+        result = await asyncio.to_thread(db.update_one,
+            {'_id':card['_id'], 'version':card.get('version')}, patch)
+        if result.matched_count:
+            if gained:
+                return (f'補償 +1，已達 {threshold} 點！可升級 {card.get("points", 0)+gained} 次。'
+                        f'用 `.pbta` 選擇升級獎勵。剩餘補償 {rest} 點。')
+            return f'補償 +1　{rest}/{threshold}，再累積 {threshold-rest} 點即可升級。'
+        card = await get_card(ctx, cfg, uid)
+        if not card:
+            break
+    raise ValueError('角色資料正在更新，請核對本次補償紀錄。')
+
+
 async def roll(ctx, action, uid, config=None):
     config = config or await rulebook(ctx)
     if not config:
         raise ValueError('請由本頻道 GM 用 `.pbta` 設定規則。手動檢定仍可用 `.p 2d6+1`。')
     card = await get_card(ctx, config, uid)
-    embed = resolve(config, card, action, ctx.client.pbta_roller)
+    embed, tier = resolve(config, card, action, ctx.client.pbta_roller)
+    if tier == 2 and config.get('threshold'):
+        try:
+            progress = await record_failure(ctx, config, uid, card)
+        except (PyMongoError, ValueError):
+            progress = '無法確認補償紀錄，請查看角色面板，勿重擲。'
+        embed.add_field(name='升級進度', value=progress, inline=False)
     actor = ctx.user if hasattr(ctx, 'user') else ctx.author
     embed.set_footer(text=f"{actor.display_name} ｜ {config['name']}")
     return embed
@@ -314,7 +358,7 @@ async def roll(ctx, action, uid, config=None):
 
 async def text_roll(message, action, client):
     try:
-        ctx = SimpleNamespace(client=client, guild=message.guild, channel=message.channel, author=message.author)
+        ctx = SimpleNamespace(id=message.id, client=client, guild=message.guild, channel=message.channel, author=message.author)
         embed = await roll(ctx, action, message.author.id)
     except ValueError as exc:
         await message.channel.send(str(exc))
@@ -336,12 +380,19 @@ def overview(config, card):
     else:
         mode = '自由填寫'
     embed = discord.Embed(title=config['name'], description=f'屬性順序 ｜ {stats}\n{mode}', color=0x476774)
+    limit = config.get('threshold')
+    embed.description += f'\n失敗補償 ｜ 每 {limit} 點可升級一次' if limit else '\n失敗補償 ｜ 未啟用，GM 可按「升級規則」設定'
     if card:
         values = '　'.join(f'{s} {v:+d}' for s,v in zip(config['stats'],totals(card)))
         embed.add_field(name=card['name'], value=values, inline=False)
         extra = '、'.join(f'{name} +{v}' for name,v in zip(config['stats'],card.get('bonus', [])) if v)
         cap = f"　屬性升級上限 {config['cap']:+d}" if config.get('cap') is not None else ''
-        embed.add_field(name=f"可用升級點 {card.get('points',0)}{cap}", value=extra or '尚未加點', inline=False)
+        embed.add_field(name=f"可升級 {card.get('points',0)} 次{cap}", value=extra or '尚未加點', inline=False)
+        threshold = config.get('threshold', 0)
+        progress = f"{card.get('xp', 0)}/{threshold}" if threshold else f"暫停累積，保留 {card.get('xp',0)} 點"
+        embed.add_field(name='補償點數', value=progress, inline=False)
+        if card.get('rewards'):
+            embed.add_field(name='已取得獎勵（最近 8 項）',value='、'.join(card['rewards'][-8:]), inline=False)
         if card.get('advances'):
             embed.add_field(name='最近異動',value='\n'.join(item['event'] for item in reversed(card['advances'][-3:])),inline=False)
     else:
@@ -390,10 +441,13 @@ class Form(discord.ui.Modal):
                 data['cap'] = numbers(args[3], 1)[0] if args[3] else None
                 saved = list(old.get('saved', [])) if old else []
                 moves = old['moves'] if old else []
+                progress = old or {}
                 if old and old['name'] != data['name']:
-                    saved.append(dict(name=old['name'], moves=old['moves']))
+                    progress = next((s for s in saved if s['name'] == data['name']), {})
+                    saved.append(dict(name=old['name'], moves=old['moves'], threshold=old.get('threshold',0), rewards=old.get('rewards',[])))
                     moves = next((s['moves'] for s in saved if s['name'] == data['name']), [])
-                    saved = [s for s in saved if s['name'] != data['name'] and s['moves']]
+                    saved = [s for s in saved if s['name'] != data['name'] and (s['moves'] or s.get('threshold') or s.get('rewards'))]
+                data.update(threshold=progress.get('threshold',0),rewards=progress.get('rewards',[]))
                 if any(m['stat'] not in data['stats'] or m['name'] in data['stats'] for m in moves):
                     raise ValueError('部分動作與新屬性衝突，請先調整相關動作。')
                 await save_config(ctx, old, dict(data, moves=moves, saved=saved))
@@ -451,12 +505,112 @@ class MoveEditor(discord.ui.Select):
         await ctx.response.send_modal(Form('管理動作', self.config, move=move))
 
 
+class ProgressRules(discord.ui.Modal, title='設定失敗補償與升級'):
+    def __init__(self, cfg):
+        super().__init__(timeout=600)
+        self.cfg = cfg
+        self.add_item(discord.ui.TextInput(label='幾點升級一次？留空暫停累積', placeholder='請填 1～999',
+            default=str(cfg.get('threshold') or ''), max_length=3, required=False))
+        self.add_item(discord.ui.TextInput(label='升級獎勵，每行一項（另有屬性 +1 和自由填寫）',
+            style=discord.TextStyle.paragraph, default='\n'.join(cfg.get('rewards', [])),
+            placeholder='學會一個新動作\n獲得一件魔法物品', max_length=2100, required=False))
+
+    async def on_submit(self, ctx):
+        await ctx.response.defer(ephemeral=True, thinking=True)
+        try:
+            check_gm(ctx)
+            raw, items = (field.value.strip() for field in self.children)
+            if raw and not re.fullmatch('[1-9][0-9]{0,2}', raw):
+                raise ValueError('門檻請填 1～999 的整數，留空可暫停累積。')
+            rewards = list(dict.fromkeys(line.strip() for line in items.splitlines() if line.strip()))
+            if len(rewards) > 25 or any(len(item)>80 or '@' in item for item in rewards):
+                raise ValueError('最多 25 項，每項限 80 字，不可含 @。')
+            await save_config(ctx, self.cfg, dict(self.cfg, threshold=int(raw or 0), rewards=rewards))
+            await show(ctx, '升級規則已儲存。' if raw else '已暫停累積，既有進度保留。')
+        except (ValueError, PyMongoError) as exc:
+            await ctx.edit_original_response(content=str(exc) if isinstance(exc, ValueError) else '無法儲存，請重新確認。')
+
+
+async def preview_reward(ctx, cfg, card, text):
+    await ctx.response.edit_message(content=f"花費 1 次升級取得「{discord.utils.escape_markdown(text)}」？"
+        f"確認後剩餘 {card['points']-1} 次。文字獎勵只做紀錄。",
+        view=ConfirmPoint(cfg, ctx.user.id, card, reward=text), allowed_mentions=discord.AllowedMentions.none())
+
+
+class CustomReward(discord.ui.Modal, title='自由填寫升級內容'):
+    text = discord.ui.TextInput(label='這次升級獲得什麼？', placeholder='例如：學會新動作「無聲施咒」', max_length=80)
+
+    def __init__(self, cfg, card):
+        super().__init__(timeout=300)
+        self.cfg, self.card = cfg, card
+
+    async def on_submit(self, ctx):
+        value = self.text.value.strip()
+        if not value or '@' in value:
+            await ctx.response.send_message('請填入獎勵內容，不可含 @。', ephemeral=True)
+            return
+        await preview_reward(ctx, self.cfg, self.card, value)
+
+
+class RewardSelect(discord.ui.Select):
+    def __init__(self, cfg, card):
+        self.cfg, self.card = cfg, card
+        super().__init__(placeholder='選擇 GM 設定的獎勵', row=1,
+                         options=[discord.SelectOption(label=v,value=str(i)) for i,v in enumerate(cfg['rewards'])])
+
+    async def callback(self, ctx):
+        await preview_reward(ctx, self.cfg, self.card, self.cfg['rewards'][int(self.values[0])])
+
+
+class Upgrade(PointsView):
+    def __init__(self, cfg, uid, card):
+        super().__init__(timeout=300)
+        self.cfg, self.card = cfg, card
+        if cfg.get('cap') is None or any(v < cfg['cap'] for v in totals(card)):
+            stats = ChooseStat(cfg, uid, card, False)
+            stats.row = 0
+            self.add_item(stats)
+        if cfg.get('rewards'):
+            self.add_item(RewardSelect(cfg, card))
+
+    @discord.ui.button(label='自由填寫升級內容', row=2, style=discord.ButtonStyle.primary)
+    async def custom(self, ctx, button):
+        await ctx.response.send_modal(CustomReward(self.cfg, self.card))
+
+
+class RewardHistory(PointsView):
+    def __init__(self, rewards):
+        super().__init__(timeout=300)
+        self.rewards = rewards
+        self.page = (len(rewards)-1)//15
+
+    def render(self):
+        start = self.page*15
+        self.previous.disabled = self.page == 0
+        self.next_page.disabled = start + 15 >= len(self.rewards)
+        lines = [f'{n}. {discord.utils.escape_markdown(r)}' for n,r in enumerate(self.rewards[start:start+15],start+1)]
+        return discord.Embed(title=f'升級獎勵 ｜ 第 {self.page+1} 頁', description='\n'.join(lines))
+
+    @discord.ui.button(label='上一頁')
+    async def previous(self, ctx, button):
+        self.page = max(0, self.page-1)
+        await ctx.response.edit_message(embed=self.render(),view=self)
+
+    @discord.ui.button(label='下一頁')
+    async def next_page(self, ctx, button):
+        self.page = min((len(self.rewards)-1)//15,self.page+1)
+        await ctx.response.edit_message(embed=self.render(),view=self)
+
+
 class Panel(PointsView):
     def __init__(self, config, card, gm):
         super().__init__(timeout=600)
         self.config, self.card = config, card
         if not gm or not config:
             self.remove_item(self.grant)
+            self.remove_item(self.progress)
+        if not card or not card.get('rewards'):
+            self.remove_item(self.history)
         if not card:
             self.remove_item(self.advance)
         if not gm:
@@ -474,22 +628,33 @@ class Panel(PointsView):
             self.add_item(ActionSelect(config,[discord.SelectOption(label=m['name'],description=m['stat'])
                 for m in config['moves']], '選擇動作，公開檢定', 2))
 
-    @discord.ui.button(label='升級加點', row=0, style=discord.ButtonStyle.success)
+    @discord.ui.button(label='升級規則', row=4)
+    async def progress(self, ctx, button):
+        check_gm(ctx)
+        await ctx.response.send_modal(ProgressRules(self.config))
+
+    @discord.ui.button(label='獎勵紀錄', row=4)
+    async def history(self, ctx, button):
+        history = RewardHistory(self.card['rewards'])
+        await ctx.response.send_message(embed=history.render(), view=history, ephemeral=True)
+
+    @discord.ui.button(label='角色升級', row=0, style=discord.ButtonStyle.success)
     async def advance(self, ctx, button):
         await ctx.response.defer(ephemeral=True, thinking=True)
+        if self.config != await rulebook(ctx):
+            raise ValueError('規則已變更，請重新開啟面板。')
         card = await get_card(ctx, self.config, ctx.user.id)
         if not card or not card.get('points'):
-            raise ValueError('目前沒有可用升級點，請等 GM 發放。')
-        view = PointsView(timeout=300)
-        view.add_item(ChooseStat(self.config, ctx.user.id, card, False))
-        await ctx.edit_original_response(content=f"尚有 {card['points']} 點，每次消耗 1 點提升一項屬性。",view=view)
+            raise ValueError('尚未達到升級門檻。' if self.config.get('threshold') else 'GM 尚未啟用失敗補償。')
+        view = Upgrade(self.config, ctx.user.id, card)
+        await ctx.edit_original_response(content=f"可升級 {card['points']} 次。每次選一項，確認後才會扣除。",view=view)
 
-    @discord.ui.button(label='發放點數', row=0)
+    @discord.ui.button(label='修正次數', row=0)
     async def grant(self, ctx, button):
         check_gm(ctx)
         view = PointsView(timeout=300)
         view.add_item(ChoosePlayer(self.config))
-        await ctx.response.send_message('請選擇要調整升級點的玩家。', view=view, ephemeral=True)
+        await ctx.response.send_message('請選擇要修正升級次數的玩家。', view=view, ephemeral=True)
 
     @discord.ui.button(label='設定規則',row=0)
     async def setup(self, ctx, button):

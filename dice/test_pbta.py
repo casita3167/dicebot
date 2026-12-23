@@ -33,7 +33,8 @@ class TestPbtA(unittest.IsolatedAsyncioTestCase):
 
     async def message(self,content):
         c=self.ctx
-        await bot.on_message(NS(author=c.user,guild=c.guild,channel=c.channel,content=content))
+        self.ctx.id = getattr(self.ctx, "id", 0) + 1
+        await bot.on_message(NS(id=self.ctx.id,author=c.user,guild=c.guild,channel=c.channel,content=content))
         return c.channel.send.await_args
 
     async def test_pool(self):
@@ -176,3 +177,76 @@ class TestPbtA(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pbta.totals(card),[0,2])
         self.assertEqual(card['points'],0)
         self.assertIn('甲 +1',pbta.overview(cfg,card).fields[1].value)
+
+    async def set_progress(self, value, rewards='新咒語\n獲得夥伴'):
+        form=pbta.ProgressRules(await pbta.rulebook(self.ctx))
+        form.children[0]._value=value
+        form.children[1]._value=rewards
+        await form.on_submit(self.ctx)
+        return await pbta.rulebook(self.ctx)
+
+    async def test_failure_progress(self):
+        await self.submit('設定角色','甲','1 2 1 -1 0')
+        await self.submit('管理動作','施法','魔法','a','b','c')
+        with patch.object(bot.random,'randint',side_effect=[3,3]):
+            await self.message('.p 施法')
+        self.assertNotIn('xp',await pbta.get_card(self.ctx,self.cfg,12))
+        cfg=await self.set_progress('2')
+        with patch.object(bot.random,'randint',side_effect=[3,4,1,1,3,3,2,2]):
+            await self.message('.p 施法')
+            await self.message('.p 2d6')
+            first=(await self.message('.p 魔法')).kwargs['embed']
+            self.assertIn('1/2',first.fields[0].value)
+            second=(await self.message('.p 施法')).kwargs['embed']
+            self.assertIn('可升級 1 次',second.fields[0].value)
+        card=await pbta.get_card(self.ctx,cfg,12)
+        self.assertEqual((card['xp'],card['points']),(0,1))
+        await pbta.record_failure(self.ctx,cfg,12,card)
+        self.assertEqual((await pbta.get_card(self.ctx,cfg,12))['xp'],0)
+        await self.set_progress('')
+        with patch.object(bot.random,'randint',return_value=1):
+            await self.message('.p 魔法')
+        self.assertEqual((await pbta.get_card(self.ctx,cfg,12))['xp'],0)
+
+    async def test_rewards_and_concurrency(self):
+        import asyncio
+        await self.submit('設定角色','甲','1 2 1 -1 0')
+        cfg=await self.set_progress('1')
+        old=await pbta.get_card(self.ctx,cfg,12)
+        await asyncio.gather(*(pbta.record_failure(NS(id=i,client=self.ctx.client,guild=self.ctx.guild,channel=self.ctx.channel),
+                                                  cfg,12,old) for i in [11,12,11]))
+        card=await pbta.get_card(self.ctx,cfg,12)
+        self.assertEqual(card['points'],2)
+        self.ctx.response.edit_message=AsyncMock()
+        upgrade=pbta.Upgrade(cfg,12,card)
+        select=next(c for c in upgrade.children if isinstance(c,pbta.RewardSelect))
+        select._values=['0']
+        await select.callback(self.ctx)
+        confirm=self.ctx.response.edit_message.await_args.kwargs['view']
+        await confirm.confirm.callback(self.ctx)
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,12,card,reward='不能重複')
+        card=await pbta.get_card(self.ctx,cfg,12)
+        modal=pbta.CustomReward(cfg,card)
+        modal.text._value='成為球隊隊長'
+        await modal.on_submit(self.ctx)
+        await self.ctx.response.edit_message.await_args.kwargs['view'].confirm.callback(self.ctx)
+        card=await pbta.get_card(self.ctx,cfg,12)
+        self.assertEqual(card['rewards'],['新咒語','成為球隊隊長'])
+        self.assertEqual(card['points'],0)
+        self.assertEqual(pbta.totals(card),[1,2,1,-1,0])
+        self.assertIn('成為球隊隊長',pbta.RewardHistory(card['rewards']).render().description)
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,12,card,reward='額外獎勵')
+
+    async def test_threshold_permission_and_switch(self):
+        self.ctx.user.id=99
+        cfg=await self.set_progress('3')
+        self.assertFalse(cfg.get('threshold'))
+        self.ctx.user.id=12
+        self.assertFalse((await self.set_progress('0')).get('threshold'))
+        await self.set_progress('3')
+        await self.submit('設定規則','別團','力量 智力','')
+        self.assertFalse((await pbta.rulebook(self.ctx)).get('threshold'))
+        await self.submit('設定規則','霍格華茲','忠誠 狡詐 聰穎 英勇 魔法','0 1 1 -1 2')
+        self.assertEqual((await pbta.rulebook(self.ctx))['threshold'],3)
