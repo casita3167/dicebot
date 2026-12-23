@@ -101,3 +101,78 @@ class TestPbtA(unittest.IsolatedAsyncioTestCase):
         await editor.callback(self.ctx)
         modal=self.ctx.response.send_modal.await_args.args[0]
         self.assertEqual([i.default for i in modal.children],['飛行','英勇','a','b','c'])
+
+    async def test_level_up(self):
+        await self.submit('設定角色','卡修斯','1 2 1 -1 0')
+        await self.submit('管理動作','施展魔法','魔法','生效','代價','失誤')
+        cfg=await pbta.rulebook(self.ctx)
+        async def read():
+            return await pbta.get_card(self.ctx,cfg,12)
+        old=await read()
+        await pbta.change_points(self.ctx,cfg,12,old,grant=2)
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,12,old,grant=2)
+        card=await read()
+        await pbta.change_points(self.ctx,cfg,12,card,stat='魔法')
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,12,card,stat='魔法')
+        await self.submit('設定角色','改名','1 2 1 -1 0')
+        card=await read()
+        self.assertEqual(card['points'],1)
+        self.assertEqual(card['values'][-1],0)
+        self.assertEqual(pbta.totals(card)[-1],1)
+        self.assertEqual(len(card['advances']),2)
+        for cmd in ('.p 魔法','.p 施展魔法'):
+            with patch.object(bot.random,'randint',side_effect=[4,5]):
+                result=(await self.message(cmd)).kwargs['embed']
+                self.assertIn('**10**',result.description)
+                if cmd.endswith('施展魔法'):
+                    self.assertIn('生效',result.description)
+        await pbta.change_points(self.ctx,cfg,12,card,stat='魔法',refund=True)
+        self.assertEqual((await read())['points'],2)
+        await pbta.change_points(self.ctx,cfg,12,await read(),grant=-2)
+        self.assertEqual((await read())['points'],0)
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,12,await read(),stat='魔法')
+
+    async def test_level_cap_and_access(self):
+        self.ctx.user.id=44
+        await self.submit('設定角色','甲','1 2 1 -1 0')
+        card=await pbta.get_card(self.ctx,self.cfg,44)
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,self.cfg,44,card,grant=1)
+        self.ctx.user.id=12
+        await pbta.change_points(self.ctx,self.cfg,44,card,grant=1)
+        await self.submit('設定規則','霍格華茲','忠誠 狡詐 聰穎 英勇 魔法','0 1 1 -1 2','2')
+        cfg=await pbta.rulebook(self.ctx)
+        card=await pbta.get_card(self.ctx,cfg,44)
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,44,card,stat='魔法')
+        self.ctx.user.id=44
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,44,card,stat='狡詐')
+        self.assertEqual((await pbta.get_card(self.ctx,cfg,44))['points'],1)
+        await pbta.change_points(self.ctx,cfg,44,card,stat='魔法')
+        with self.assertRaises(ValueError):
+            await pbta.change_points(self.ctx,cfg,44,await pbta.get_card(self.ctx,cfg,44),stat='魔法',refund=True)
+
+    async def test_legacy_and_template(self):
+        await self.submit('設定規則','固定','甲 乙','範本：-1 2')
+        cfg=await pbta.rulebook(self.ctx)
+        key=pbta.profile_id(self.ctx,cfg,12)
+        pbta.database(self.ctx).pbta_characters.insert_one(dict(_id=key,name='舊卡',values=[-1,2],template='範本'))
+        card=await pbta.get_card(self.ctx,cfg,12)
+        await pbta.change_points(self.ctx,cfg,12,card,grant=1)
+        card=await pbta.get_card(self.ctx,cfg,12)
+        view=pbta.Panel(cfg,card,True)
+        self.assertEqual(len(view.to_components()[0]['components']),5)
+        selector=pbta.ChooseStat(cfg,12,card,False)
+        selector._values=['甲']
+        self.ctx.response.edit_message=AsyncMock()
+        await selector.callback(self.ctx)
+        confirm=self.ctx.response.edit_message.await_args.kwargs['view']
+        await confirm.confirm.callback(self.ctx)
+        card=await pbta.get_card(self.ctx,cfg,12)
+        self.assertEqual(pbta.totals(card),[0,2])
+        self.assertEqual(card['points'],0)
+        self.assertIn('甲 +1',pbta.overview(cfg,card).fields[1].value)

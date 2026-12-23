@@ -65,6 +65,164 @@ def character(config, name, raw):
     return dict(name=label(name), values=values, template=template)
 
 
+def totals(card):
+    return [base + bonus for base, bonus in zip(card['values'], card.get('bonus', [0] * len(card['values'])))]
+
+
+async def change_points(ctx, config, uid, card, *, grant=None, stat=None, refund=False):
+    """Compare-and-set the exact card version shown in the private panel."""
+    if not card:
+        raise ValueError('這位玩家尚未在本頻道建立角色。')
+    if config != await rulebook(ctx):
+        raise ValueError('規則已更新，請重新開啟面板。')
+    points = card.get('points', 0)
+    bonus = list(card.get('bonus', [0] * len(config['stats'])))
+    if grant is not None:
+        check_gm(ctx)
+        if not grant or abs(grant) > 99 or points + grant < 0:
+            raise ValueError('每次可發放或收回 1～99 點，不能超過尚未使用的點數。')
+        points += grant
+        event = f'GM 調整點數 {grant:+d}'
+    else:
+        if stat not in config['stats']:
+            raise ValueError('請選擇有效的屬性。')
+        i = config['stats'].index(stat)
+        if refund:
+            check_gm(ctx)
+            if not bonus[i]:
+                raise ValueError('這項屬性沒有可退回的升級點。')
+            points += 1
+            bonus[i] -= 1
+            event = f'GM 退回「{stat}」1 點'
+        else:
+            if uid != ctx.user.id or points < 1:
+                raise ValueError('只能使用自己的剩餘點數。')
+            if config.get('cap') is not None and totals(card)[i] >= config['cap']:
+                raise ValueError('這項屬性已達升級上限，未扣點。')
+            points -= 1
+            bonus[i] += 1
+            event = f'{stat} +1（目前 {card["values"][i]+bonus[i]:+d}）'
+    key = profile_id(ctx, config, uid)
+    if key != card['_id']:
+        raise ValueError('角色不符，請重新選擇。')
+    query = {'_id': key, 'version': card.get('version')}
+    changes = {'points': points, 'bonus': bonus, 'version': uuid4().hex}
+    entry = {'by': str(ctx.user.id), 'event': event, 'remaining': points}
+    result = await asyncio.to_thread(database(ctx).pbta_characters.update_one, query,
+        {'$set': changes, '$push': {'advances': {'$each': [entry], '$slice': -30}}})
+    if not result.matched_count:
+        raise ValueError('角色已更新，這次沒有扣點或發點。請重新開啟面板。')
+    return f"{card['name']} ｜ {event}，剩餘 {points} 點。"
+
+
+class PointsView(discord.ui.View):
+    async def on_error(self, ctx, error, item):
+        if not isinstance(error, (ValueError, PyMongoError)):
+            return await super().on_error(ctx, error, item)
+        message = str(error) if isinstance(error, ValueError) else '資料庫暫時無法連線，請重新開啟面板確認點數。'
+        if ctx.response.is_done():
+            await ctx.edit_original_response(content=message, view=None)
+        else:
+            await ctx.response.send_message(message, ephemeral=True)
+
+
+class ConfirmPoint(PointsView):
+    def __init__(self, config, uid, card, **change):
+        super().__init__(timeout=120)
+        self.config, self.uid, self.card, self.change = config, uid, card, change
+
+    @discord.ui.button(label='確認', style=discord.ButtonStyle.success)
+    async def confirm(self, ctx, button):
+        await ctx.response.defer()
+        message = await change_points(ctx, self.config, self.uid, self.card, **self.change)
+        if 'grant' not in self.change and not self.change.get('refund'):
+            try:
+                await show(ctx, message)
+            except (ValueError, PyMongoError):
+                await ctx.edit_original_response(content=message, view=None, embed=None)
+        else:
+            await ctx.edit_original_response(content=message, view=None, embed=None)
+        self.stop()
+
+    @discord.ui.button(label='取消')
+    async def cancel(self, ctx, button):
+        await ctx.response.edit_message(content='已取消，點數不變。', view=None, embed=None)
+        self.stop()
+
+
+class ChooseStat(discord.ui.Select):
+    def __init__(self, config, uid, card, refund):
+        self.config, self.uid, self.card, self.refund = config, uid, card, refund
+        options = []
+        for stat, base, value in zip(config['stats'], card['values'], totals(card)):
+            if refund and value == base:
+                continue
+            if not refund and config.get('cap') is not None and value >= config['cap']:
+                continue
+            options.append(discord.SelectOption(label=f'{stat}　{value:+d} → {value + (-1 if refund else 1):+d}', value=stat))
+        if not options:
+            raise ValueError('所有屬性都已達升級上限。')
+        super().__init__(placeholder='退回 1 點至玩家可用點數' if refund else '選擇要提升的屬性', options=options)
+
+    async def callback(self, ctx):
+        stat = self.values[0]
+        old = totals(self.card)[self.config['stats'].index(stat)]
+        diff = -1 if self.refund else 1
+        text = f"{self.card['name']} ｜ {stat}　{old:+d} → {old+diff:+d}，確認後剩餘 {self.card.get('points',0)-diff} 點。"
+        await ctx.response.edit_message(content=text, embed=None,
+            view=ConfirmPoint(self.config, self.uid, self.card, stat=stat, refund=self.refund))
+
+
+class GrantForm(discord.ui.Modal, title='調整未使用的升級點'):
+    amount = discord.ui.TextInput(label='發放填正數，收回填負數', placeholder='例如 2 或 -1', max_length=3)
+
+    def __init__(self, config, uid, card):
+        super().__init__(timeout=180)
+        self.config, self.uid, self.card = config, uid, card
+
+    async def on_submit(self, ctx):
+        raw = self.amount.value.strip()
+        if not re.fullmatch(r'[+-]?[1-9][0-9]?', raw):
+            await ctx.response.send_message('請輸入 1～99 或 -1～-99。', ephemeral=True)
+            return
+        value = int(raw)
+        before = self.card.get('points',0)
+        if before + value < 0:
+            await ctx.response.send_message(f'最多可收回 {before} 點。', ephemeral=True)
+            return
+        await ctx.response.edit_message(content=f"{self.card['name']} ｜ 可用點數 {before} → {before+value}，確定調整嗎？",
+            embed=None, view=ConfirmPoint(self.config, self.uid, self.card, grant=value))
+
+
+class ManagePoints(PointsView):
+    def __init__(self, config, uid, card):
+        super().__init__(timeout=300)
+        self.config, self.uid, self.card = config, uid, card
+        if any(card.get('bonus', [])):
+            self.add_item(ChooseStat(config, uid, card, True))
+
+    @discord.ui.button(label='發放／收回點數', style=discord.ButtonStyle.primary)
+    async def grant(self, ctx, button):
+        check_gm(ctx)
+        await ctx.response.send_modal(GrantForm(self.config, self.uid, self.card))
+
+
+class ChoosePlayer(discord.ui.UserSelect):
+    def __init__(self, config):
+        super().__init__(placeholder='選擇一位玩家')
+        self.config = config
+
+    async def callback(self, ctx):
+        check_gm(ctx)
+        await ctx.response.defer()
+        player = self.values[0]
+        card = await get_card(ctx, self.config, player.id)
+        if not card:
+            raise ValueError('這位玩家尚未在本頻道建立角色。')
+        await ctx.edit_original_response(content=f'管理 {player.display_name} 的升級點', embed=overview(self.config, card),
+            view=ManagePoints(self.config, player.id, card))
+
+
 def edit_move(config, name, stat, outcomes):
     name, stat = label(name), stat.strip()
     moves = [m for m in config['moves'] if m['name'] != name]
@@ -88,7 +246,7 @@ def resolve(config, card, action, roller):
     stat = move['stat'] if move else action
     if stat not in config['stats']:
         raise ValueError('找不到這個屬性或動作。用 `.pbta` 查看本頻道的設定。')
-    mod = card['values'][config['stats'].index(stat)]
+    mod = totals(card)[config['stats'].index(stat)]
     a, b, _, total, result = roller(f'2d6{mod:+d}')
     tier = 0 if total >= 10 else 1 if total >= 7 else 2
     title = f"{card['name']} ｜ {action}"
@@ -179,8 +337,13 @@ def overview(config, card):
         mode = '自由填寫'
     embed = discord.Embed(title=config['name'], description=f'屬性順序 ｜ {stats}\n{mode}', color=0x476774)
     if card:
-        values = '　'.join(f'{s} {v:+d}' for s,v in zip(config['stats'],card['values']))
+        values = '　'.join(f'{s} {v:+d}' for s,v in zip(config['stats'],totals(card)))
         embed.add_field(name=card['name'], value=values, inline=False)
+        extra = '、'.join(f'{name} +{v}' for name,v in zip(config['stats'],card.get('bonus', [])) if v)
+        cap = f"　屬性升級上限 {config['cap']:+d}" if config.get('cap') is not None else ''
+        embed.add_field(name=f"可用升級點 {card.get('points',0)}{cap}", value=extra or '尚未加點', inline=False)
+        if card.get('advances'):
+            embed.add_field(name='最近異動',value='\n'.join(item['event'] for item in reversed(card['advances'][-3:])),inline=False)
     else:
         embed.add_field(name='尚未建立角色', value='按「設定角色」，依上方順序填數值或輸入模板名稱。', inline=False)
     embed.set_footer(text='每人一張使用中的角色卡 ｜ 選擇屬性或動作會公開擲骰')
@@ -201,12 +364,14 @@ class Form(discord.ui.Modal):
             field('屬性名稱（空格分隔）', '忠誠 狡詐 聰穎 英勇 魔法', ' '.join(cfg.get('stats',[])), size=650)
             field('數值組合／留空自由填寫／每行一組模板', '0 1 1 -1 2\n或填 學者：0 1 2 -1 1',
                   allocation or ' '.join(map(str,cfg.get('pool',[]))), True, False, 3000)
+            field('單項升級上限（留空不限，不影響初始值）','例如 3',
+                  str(cfg['cap']) if cfg.get('cap') is not None else '',required=False,size=3)
         elif mode == '設定角色':
             field('角色名（儲存會更新你目前的角色）','卡修斯',card['name'] if card else '')
             if config['templates']:
                 field('模板名稱', '、'.join(config['templates']), card['template'] if card else '')
             else:
-                field('依面板屬性順序填數字，用空格分隔',' '.join(config['stats']),
+                field('依序填初始值，升級加成另計',' '.join(config['stats']),
                       ' '.join(map(str,card['values'])) if card else '',size=150)
         else:
             field('動作名（同名會更新）','施展魔法',move['name'] if move else '')
@@ -221,7 +386,8 @@ class Form(discord.ui.Modal):
             old = self.config
             if self.mode == '設定規則':
                 check_gm(ctx)
-                data = rules(*args)
+                data = rules(*args[:3])
+                data['cap'] = numbers(args[3], 1)[0] if args[3] else None
                 saved = list(old.get('saved', [])) if old else []
                 moves = old['moves'] if old else []
                 if old and old['name'] != data['name']:
@@ -235,8 +401,9 @@ class Form(discord.ui.Modal):
                 if old != await rulebook(ctx):
                     raise ValueError('規則已變更，請重新開啟面板。')
                 card = character(old,*args)
-                await asyncio.to_thread(database(ctx).pbta_characters.replace_one,
-                    {'_id':profile_id(ctx,old,ctx.user.id)},card,upsert=True)
+                card['version'] = uuid4().hex
+                await asyncio.to_thread(database(ctx).pbta_characters.update_one,
+                    {'_id':profile_id(ctx,old,ctx.user.id)}, {'$set':card}, upsert=True)
             else:
                 check_gm(ctx)
                 if self.original and args[0] != self.original['name']:
@@ -284,10 +451,14 @@ class MoveEditor(discord.ui.Select):
         await ctx.response.send_modal(Form('管理動作', self.config, move=move))
 
 
-class Panel(discord.ui.View):
+class Panel(PointsView):
     def __init__(self, config, card, gm):
         super().__init__(timeout=600)
         self.config, self.card = config, card
+        if not gm or not config:
+            self.remove_item(self.grant)
+        if not card:
+            self.remove_item(self.advance)
         if not gm:
             self.remove_item(self.setup)
             self.remove_item(self.move)
@@ -296,12 +467,29 @@ class Panel(discord.ui.View):
             self.remove_item(self.move)
         elif card:
             self.add_item(ActionSelect(config,[discord.SelectOption(label=f'{s} {v:+d}',value=s)
-                for s,v in zip(config['stats'],card['values'])], '選擇屬性，公開檢定', 1))
+                for s,v in zip(config['stats'],totals(card))], '選擇屬性，公開檢定', 1))
         if gm and config and config['moves']:
             self.add_item(MoveEditor(config))
         if card and config and config['moves']:
             self.add_item(ActionSelect(config,[discord.SelectOption(label=m['name'],description=m['stat'])
                 for m in config['moves']], '選擇動作，公開檢定', 2))
+
+    @discord.ui.button(label='升級加點', row=0, style=discord.ButtonStyle.success)
+    async def advance(self, ctx, button):
+        await ctx.response.defer(ephemeral=True, thinking=True)
+        card = await get_card(ctx, self.config, ctx.user.id)
+        if not card or not card.get('points'):
+            raise ValueError('目前沒有可用升級點，請等 GM 發放。')
+        view = PointsView(timeout=300)
+        view.add_item(ChooseStat(self.config, ctx.user.id, card, False))
+        await ctx.edit_original_response(content=f"尚有 {card['points']} 點，每次消耗 1 點提升一項屬性。",view=view)
+
+    @discord.ui.button(label='發放點數', row=0)
+    async def grant(self, ctx, button):
+        check_gm(ctx)
+        view = PointsView(timeout=300)
+        view.add_item(ChoosePlayer(self.config))
+        await ctx.response.send_message('請選擇要調整升級點的玩家。', view=view, ephemeral=True)
 
     @discord.ui.button(label='設定規則',row=0)
     async def setup(self, ctx, button):
