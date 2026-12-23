@@ -161,6 +161,14 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         ctx.user.bot = False
         ctx.channel.send = AsyncMock()
         with patch.object(bot.bot, 'process_commands', AsyncMock()):
-            for text in ('隨機應變', '今天隨機抽人'):
+            for text in ('隨機應變', '今天隨機抽人', '約團', '今天想約團嗎？', '約團 明天'):
                 await bot.on_message(NS(author=ctx.user, guild=ctx.guild, channel=ctx.channel, content=text))
         ctx.channel.send.assert_not_awaited()
+
+    async def test_party_text_requires_dot(self):
+        ctx = interaction(3)
+        ctx.user.bot = False
+        ctx.channel.send = AsyncMock()
+        await bot.on_message(NS(author=ctx.user, guild=ctx.guild, channel=ctx.channel, content='.約團'))
+        ctx.channel.send.assert_awaited_once()
+        self.assertIsInstance(ctx.channel.send.await_args.kwargs['view'], bot.party_poll.Launch)

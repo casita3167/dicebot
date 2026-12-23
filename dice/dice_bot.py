@@ -9792,7 +9792,7 @@ async def on_message(message):
         await message.channel.send(embed=embed)
         return
 
-    if message.guild and content in ('約團', '.約團'):
+    if message.guild and content == '.約團':
         await message.channel.send('按下方按鈕，填寫團名、日期和需要的玩家人數。', view=party_poll.Launch())
         return
 
