@@ -1158,7 +1158,8 @@ NPC_FORM_URL = "https://casita3167.github.io/dicebot/npc_card_form/"
 class NpcCardFormModal(discord.ui.Modal):
     """`.npc` 面板上按鈕跳出的 Discord 原生表單，取代原本的文字指令 `.npc add` / `.npc edit`。
     跟網頁版表單（index.html）分工：網頁版負責『貼劇本自動辨識』，這個 Modal 負責『人在 Discord 裡就手動填』。"""
-    def __init__(self, guild_id, mode):
+    def __init__(self, guild_id, mode, origin):
+        self.origin = origin
         super().__init__(title="➕ 建立/覆蓋 NPC 卡" if mode == 'add' else "✏️ 局部更新 NPC 卡")
         self.guild_id = guild_id
         self.mode = mode
@@ -1176,8 +1177,7 @@ class NpcCardFormModal(discord.ui.Modal):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not gm_manager.is_gm_anywhere_in_guild(self.guild_id, interaction.user.id):
-            await interaction.response.send_message(embed=discord.Embed(title="❌ 僅限 GM 使用", description="請先在任一頻道用 `.drgm addgm` 登記為 GM。", color=0xff0000), ephemeral=True)
+        if not await self.origin.check(interaction):
             return
         name = str(self.name_input.value or '').strip()
         if not name or re.search(r'\s', name):
@@ -1215,7 +1215,7 @@ class NpcPagedSelect(discord.ui.Select):
     def __init__(self, view_ref, page_names):
         self.view_ref = view_ref
         options = [discord.SelectOption(label=name[:100], value=name[:100]) for name in page_names]
-        placeholder = "選擇要刪除的 NPC…" if view_ref.mode == 'del' else "選擇要查看的 NPC…"
+        placeholder = "選擇要刪除的 NPC…" if view_ref.mode == 'del' else "選擇 NPC…"
         super().__init__(placeholder=placeholder, options=options, min_values=1, max_values=1)
 
     async def callback(self, interaction: discord.Interaction):
@@ -1236,13 +1236,9 @@ class NpcPagedNavButton(discord.ui.Button):
         await self.view_ref.change_page(interaction, self.direction)
 
 class NpcPagedSelectView(discord.ui.View):
-    """`.npc` 面板「🗑️ 刪除 NPC」（mode='del'）／「🔍 查看 NPC」（mode='show'）共用：
-    NPC 數量在 25 個以內只顯示單一選單，超過會自動分頁。NPC 清單是 guild 共用（不分玩家），
-    所以不像角色卡選單要分 user_id／actor_id，只需要 actor_id 防止別人手滑動到別人叫出來的選單；
-    mode='del' 的 GM 身分檢查刻意留到選到人之後才做第二次（按鈕那關已經擋過一次），
-    避免選單開著的這段時間 GM 身分被收回卻沒即時擋下來。"""
-    def __init__(self, mode, guild_id, actor_id, names):
-        super().__init__(timeout=60)
+    def __init__(self, mode, guild_id, actor_id, names, origin):
+        super().__init__(timeout=300)
+        self.origin = origin
         self.mode = mode
         self.guild_id = guild_id
         self.actor_id = actor_id
@@ -1267,7 +1263,7 @@ class NpcPagedSelectView(discord.ui.View):
             self.add_item(next_btn)
 
     def make_embed(self):
-        title = "🗑️ 刪除 NPC" if self.mode == 'del' else "🔍 查看 NPC"
+        title = {'del':'刪除 NPC', 'show':'查看 NPC', 'cc':'CoC 技能檢定', 'hp':'調整 HP'}[self.mode]
         desc = "請選擇 NPC："
         if self.total_pages > 1:
             desc += f"（第 {self.page + 1}／{self.total_pages} 頁，共 {len(self.names)} 個）"
@@ -1277,7 +1273,7 @@ class NpcPagedSelectView(discord.ui.View):
         if interaction.user.id != self.actor_id:
             await interaction.response.send_message("這不是你叫出來的選單喔，請自己打 `.npc` 開啟面板操作。", ephemeral=True)
             return False
-        return True
+        return await self.origin.check(interaction)
 
     async def change_page(self, interaction: discord.Interaction, direction):
         if not await self._check_actor(interaction):
@@ -1293,6 +1289,15 @@ class NpcPagedSelectView(discord.ui.View):
         if not card:
             await interaction.response.edit_message(embed=discord.Embed(title="❌ 這張 NPC 卡已經不存在了", color=0xff0000), view=None)
             return
+        if self.mode == 'hp':
+            return await interaction.response.send_modal(NpcHealth(self.origin, name))
+        if self.mode == 'cc':
+            skills = card.get('skills') or {}
+            if not skills:
+                return await interaction.response.send_message('這張卡尚未設定技能。')
+            return await interaction.response.edit_message(
+                content=f'{name} ｜ 選擇技能', embed=None, view=NpcSkills(self.origin, name, skills),
+                allowed_mentions=discord.AllowedMentions.none())
         if self.mode == 'del':
             if not gm_manager.is_gm_anywhere_in_guild(self.guild_id, interaction.user.id):
                 await interaction.response.send_message(embed=discord.Embed(title="❌ 僅限 GM 使用", description="請先在任一頻道用 `.drgm addgm` 登記為 GM。", color=0xff0000), ephemeral=True)
@@ -1302,59 +1307,156 @@ class NpcPagedSelectView(discord.ui.View):
         else:  # 'show'
             await interaction.response.edit_message(embed=discord.Embed(title=f"🗒️ {name}", description=_format_npc_card(card), color=0x00aaff), view=None)
 
-class NpcFormView(discord.ui.View):
-    """`.npc form` 回傳的面板：連到網頁版表單的連結按鈕，加四個直接跳 Discord 互動元件的按鈕。"""
-    def __init__(self, guild_id):
+class NpcHealth(discord.ui.Modal, title='調整 NPC 的 HP'):
+    change = discord.ui.TextInput(label='調整值或指定 HP', placeholder='+5、-1d6 或 10', max_length=32)
+
+    def __init__(self, origin, name):
         super().__init__(timeout=300)
-        self.guild_id = guild_id
-        self.add_item(discord.ui.Button(label="📝 開啟網頁表單（可貼劇本自動辨識）", style=discord.ButtonStyle.link, url=NPC_FORM_URL))
+        self.origin, self.name = origin, name
+        self.title = f'調整 HP ｜ {name[:30]}'
 
-    @discord.ui.button(label="同步試算表", row=1, style=discord.ButtonStyle.success)
-    async def sync_sheet(self, interaction, button):
-        await npc_sheet.start(interaction, 'sync')
-
-    @discord.ui.button(label="PbtA 擲骰", row=1, style=discord.ButtonStyle.primary)
-    async def roll_sheet(self, interaction, button):
-        await npc_sheet.start(interaction, 'roll')
-
-    @discord.ui.button(label="更換試算表", row=1)
-    async def bind_sheet(self, interaction, button):
-        await npc_sheet.start(interaction, 'bind')
-
-    @discord.ui.button(label="➕ 新增/覆蓋 NPC", style=discord.ButtonStyle.primary)
-    async def add_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not gm_manager.is_gm_anywhere_in_guild(self.guild_id, interaction.user.id):
-            await interaction.response.send_message(embed=discord.Embed(title="❌ 僅限 GM 使用", description="請先在任一頻道用 `.drgm addgm` 登記為 GM。", color=0xff0000), ephemeral=True)
+    async def on_submit(self, ctx):
+        if not await self.origin.check(ctx):
             return
-        await interaction.response.send_modal(NpcCardFormModal(self.guild_id, 'add'))
+        num, relative, note, error = _parse_quick_delta(self.change.value.strip())
+        if error:
+            return await ctx.response.send_message(error)
+        old, new = npc_card_manager.adjust_hp(self.origin.guild.id, self.name, num, relative)
+        if old is None:
+            return await ctx.response.send_message('這張 NPC 卡已不存在。')
+        await ctx.response.send_message(f'{self.name}　HP {old} → {new}　{note or ""}',
+                                        allowed_mentions=discord.AllowedMentions.none())
 
-    @discord.ui.button(label="✏️ 局部更新 NPC", style=discord.ButtonStyle.secondary)
-    async def edit_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not gm_manager.is_gm_anywhere_in_guild(self.guild_id, interaction.user.id):
-            await interaction.response.send_message(embed=discord.Embed(title="❌ 僅限 GM 使用", description="請先在任一頻道用 `.drgm addgm` 登記為 GM。", color=0xff0000), ephemeral=True)
-            return
-        await interaction.response.send_modal(NpcCardFormModal(self.guild_id, 'edit'))
 
-    @discord.ui.button(label="🔍 查看 NPC", style=discord.ButtonStyle.secondary)
-    async def show_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+class NpcSkills(discord.ui.View):
+    def __init__(self, origin, name, skills, page=0):
+        super().__init__(timeout=300)
+        self.origin, self.name = origin, name
+        self.skills = list(skills.items())
+        start = page * 25
+        menu = discord.ui.Select(placeholder='選擇技能', row=0, options=[
+            discord.SelectOption(label=f'{key[:82]} ({value}%)'[:100], value=str(i))
+            for i, (key, value) in enumerate(self.skills[start:start + 25], start)])
+
+        async def pick(ctx):
+            key, value = self.skills[int(menu.values[0])]
+            view = NpcCheck(origin, name, key, value)
+            await ctx.response.send_message(view.summary(), view=view,
+                                            allowed_mentions=discord.AllowedMentions.none())
+        menu.callback = pick
+        self.add_item(menu)
+        for label, page_no in [('上一頁', page-1), ('下一頁', page+1)]:
+            if 0 <= page_no * 25 < len(self.skills):
+                button = discord.ui.Button(label=label, row=1)
+
+                async def turn(ctx, target=page_no):
+                    await ctx.response.edit_message(view=NpcSkills(origin, name, skills, target))
+                button.callback = turn
+                self.add_item(button)
+
+    async def interaction_check(self, ctx):
+        return await self.origin.check(ctx)
+
+
+class NpcCheck(npc_sheet.RollChoice):
+    def __init__(self, origin, name, key, value):
+        super().__init__(origin, self.check_skill)
+        self.name, self.key, self.value = name, key, value
+        self.bonus = 0
+
+    def summary(self):
+        return (f'{self.name} ｜ {self.key} ({self.value}%) ｜ 獎懲骰 {self.bonus:+}\\n'
+                f'公開目的地：{self.origin.label}')
+
+    @discord.ui.select(placeholder='獎懲骰（預設一般）', row=0, options=[
+        discord.SelectOption(label=label, value=str(i))
+        for i,label in enumerate(['懲罰骰 2', '懲罰骰 1', '一般', '獎勵骰 1', '獎勵骰 2'], -2)])
+    async def change_bonus(self, ctx, select):
+        if await self.origin.check(ctx):
+            self.bonus = int(select.values[0])
+            await ctx.response.edit_message(content=self.summary(), view=self,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+    async def check_skill(self, ctx):
+        card = npc_card_manager.get(self.origin.guild.id, self.name)
+        if not card or card.get('skills', {}).get(self.key) != self.value:
+            raise ValueError('這張卡的技能已變動，請重新選擇。')
+        crit, fumble = get_effective_range(self.origin)
+        roll, level, detail, _ = coc_check(self.value, self.bonus, crit, fumble)
+        return (f'**{discord.utils.escape_markdown(self.name)} ｜ {discord.utils.escape_markdown(self.key)}** '
+                f'({self.value}%)　{detail} → {roll} → **{level}**')
+
+
+class NpcFormView(discord.ui.View):
+    def __init__(self, guild_id, origin=None):
+        super().__init__(timeout=300)
+        self.guild_id, self.origin = guild_id, origin
+        self.add_item(discord.ui.Button(label='網頁表單（貼劇本自動辨識）',
+                                        style=discord.ButtonStyle.link, url=NPC_FORM_URL, row=3))
+
+    async def interaction_check(self, ctx):
+        return bool(self.origin) and await self.origin.check(ctx)
+
+    @discord.ui.button(label='同步試算表', row=0, style=discord.ButtonStyle.success)
+    async def sync_sheet(self, ctx, button):
+        await npc_sheet.start(ctx, 'sync', self.origin)
+
+    @discord.ui.button(label='PbtA 擲骰', row=0, style=discord.ButtonStyle.primary)
+    async def roll_sheet(self, ctx, button):
+        await npc_sheet.start(ctx, 'roll', self.origin)
+
+    @discord.ui.button(label='更換試算表', row=0)
+    async def bind_sheet(self, ctx, button):
+        await npc_sheet.start(ctx, 'bind', self.origin)
+
+    @discord.ui.button(label='新增／覆蓋 NPC', row=1, style=discord.ButtonStyle.primary)
+    async def add_button(self, ctx, button):
+        await ctx.response.send_modal(NpcCardFormModal(self.guild_id, 'add', self.origin))
+
+    @discord.ui.button(label='局部更新 NPC', row=1)
+    async def edit_button(self, ctx, button):
+        await ctx.response.send_modal(NpcCardFormModal(self.guild_id, 'edit', self.origin))
+
+    async def choose(self, ctx, mode):
         names = npc_card_manager.list_names(self.guild_id)
         if not names:
-            await interaction.response.send_message(embed=discord.Embed(title="❌ 目前沒有任何 NPC 卡", color=0xff0000), ephemeral=True)
-            return
-        view = NpcPagedSelectView('show', self.guild_id, interaction.user.id, names)
-        await interaction.response.send_message(embed=view.make_embed(), view=view, ephemeral=True)
+            return await ctx.response.send_message('目前沒有 CoC NPC 卡，請先新增。')
+        view = NpcPagedSelectView(mode, self.guild_id, ctx.user.id, names, self.origin)
+        await ctx.response.send_message(embed=view.make_embed(), view=view)
 
-    @discord.ui.button(label="🗑️ 刪除 NPC", style=discord.ButtonStyle.danger)
-    async def del_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not gm_manager.is_gm_anywhere_in_guild(self.guild_id, interaction.user.id):
-            await interaction.response.send_message(embed=discord.Embed(title="❌ 僅限 GM 使用", description="請先在任一頻道用 `.drgm addgm` 登記為 GM。", color=0xff0000), ephemeral=True)
-            return
-        names = npc_card_manager.list_names(self.guild_id)
-        if not names:
-            await interaction.response.send_message(embed=discord.Embed(title="❌ 目前沒有任何 NPC 卡", color=0xff0000), ephemeral=True)
-            return
-        view = NpcPagedSelectView('del', self.guild_id, interaction.user.id, names)
-        await interaction.response.send_message(embed=view.make_embed(), view=view, ephemeral=True)
+    @discord.ui.button(label='查看 NPC', row=1)
+    async def show_button(self, ctx, button):
+        await self.choose(ctx, 'show')
+
+    @discord.ui.button(label='刪除 NPC', row=1, style=discord.ButtonStyle.danger)
+    async def del_button(self, ctx, button):
+        await self.choose(ctx, 'del')
+
+    @discord.ui.button(label='CoC 技能檢定', row=2, style=discord.ButtonStyle.primary)
+    async def cc_button(self, ctx, button):
+        await self.choose(ctx, 'cc')
+
+    @discord.ui.button(label='調整 HP', row=2)
+    async def hp_button(self, ctx, button):
+        await self.choose(ctx, 'hp')
+
+
+async def send_npc_dm(guild, channel, user):
+    origin = npc_sheet.Origin(guild, channel, user)
+    embed = discord.Embed(title='NPC 管理', color=0x00aaff,
+        description=(f'**{origin.label}**\\n選好角色與技能後，再選擇暗骰或公開擲骰。'
+                     '只有按「公開擲骰」才會把結果傳回上方頻道。'))
+    embed.add_field(name='PbtA', value='先同步試算表，再選角色及屬性。清單依頻道分開。', inline=False)
+    embed.add_field(name='CoC', value='NPC 卡由同一伺服器共用，檢定會套用原頻道的判定範圍。', inline=False)
+    embed.set_footer(text='閒置 5 分鐘後請回原頻道輸入 .npc 重開面板')
+    try:
+        await user.send(embed=embed, view=NpcFormView(guild.id, origin))
+        return True
+    except discord.HTTPException:
+        return False
+
+
+NPC_DM_ERROR = '無法傳送私訊，請開啟這個伺服器的成員私訊權限後再試一次。'
 
 # ---------- 結團成長紀錄 ----------
 def _channel_uses_strict_whitelist(guild_id, channel_id):
@@ -8352,34 +8454,20 @@ async def _dot_pc(message, cmd, cmd_lower):
     return False
 
 async def _dot_npc(message, cmd, cmd_lower):
-    """`.npc` GM 專用的 NPC／怪物簡易卡：建立/編輯/刪除/查看/列表、快速調 HP、直接用卡上技能檢定。
-    刻意做成純文字指令（跟 `.cmd`／`.rts` 同風格），不像 `.pc` 那樣有面板——這種卡片本來就只是
-    GM 戰前隨手記兩三個數值用的，不需要匯入/驗證那一整套。
-    有處理回傳 True，沒輪到自己回傳 False 讓分派器往下找。"""
+    """Private NPC controls. Explicit text checks retain public results."""
     if not re.match(r'^npc(?![a-z])', cmd_lower):
         return False
+    if not message.guild:
+        await message.channel.send('請在跑團頻道輸入 .npc，讓我知道公開結果要送去哪裡。')
+        return True
     guild_id = message.guild.id
-
-    def _is_gm():
-        return gm_manager.is_gm_anywhere_in_guild(guild_id, message.author.id)
-
-    def _gm_only_error():
-        return discord.Embed(title="❌ 僅限 GM 使用", description="請先在任一頻道用 `.drgm addgm` 登記為 GM。", color=0xff0000)
+    if not is_gm(guild_id, message.channel.id, message.author.id):
+        await message.channel.send('只有本頻道登記的 GM 可以使用 NPC 面板。')
+        return True
 
     async def _send_npc_panel():
-        await message.channel.send(
-            embed=discord.Embed(
-                title="🧾 NPC 卡",
-                description=(
-                    "PbtA：本頻道 GM 首次按「同步試算表」貼上連結，之後按同一鍵更新。同步會取代此頻道的 PbtA NPC 清單。按「PbtA 擲骰」選角色與屬性。\nCoC：新增、更新、查看、刪除或開啟網頁表單。\n"
-                    "「查看」「刪除」會跳出選單直接選 NPC，不用打名稱。\n"
-                    "`.npc hp 名稱 +5`／`-1d6`／`10`　快速調整 HP（用法同 `.hp`）\n"
-                    "`.npc cc 名稱 技能[,技能2]`　用卡上技能值檢定（支援 cc1/cc2/ccn1/ccn2 後綴）"
-                ),
-                color=0x00aaff,
-            ),
-            view=NpcFormView(guild_id),
-        )
+        if not await send_npc_dm(message.guild, message.channel, message.author):
+            await message.channel.send(NPC_DM_ERROR)
 
     parts = cmd[3:].strip().split(maxsplit=1)
     if not parts:
@@ -8389,26 +8477,25 @@ async def _dot_npc(message, cmd, cmd_lower):
     sub = sub_raw.lower()
     rest = parts[1] if len(parts) > 1 else ""
 
-    if sub in ('add', 'edit'):
-        await message.channel.send(embed=discord.Embed(
-            title="ℹ️ 已改用按鈕表單",
-            description="新增/覆蓋、局部更新 NPC 現在請直接打 `.npc`，跳出面板後點按鈕填表單。",
-            color=0x00aaff,
-        ))
+    if sub in ('add', 'edit', 'form'):
+        await _send_npc_panel()
         return True
 
+    async def private(embed):
+        try:
+            await message.author.send(embed=embed)
+        except discord.HTTPException:
+            await message.channel.send('無法傳送私訊。若剛才修改了資料，請先開啟私訊並查詢結果，避免重複操作。')
+
     if sub == 'del':
-        if not _is_gm():
-            await message.channel.send(embed=_gm_only_error())
-            return True
         name = rest.strip()
         if not name:
-            await message.channel.send(embed=discord.Embed(title="❌ 請提供名稱", color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 請提供名稱", color=0xff0000))
             return True
         if npc_card_manager.delete(guild_id, name):
-            await message.channel.send(embed=discord.Embed(title="✅ 已刪除 NPC 卡", description=name, color=0x00aaff))
+            await private(embed=discord.Embed(title="✅ 已刪除 NPC 卡", description=name, color=0x00aaff))
         else:
-            await message.channel.send(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
         return True
 
     if sub in ('show', 'list'):
@@ -8416,41 +8503,34 @@ async def _dot_npc(message, cmd, cmd_lower):
         if sub == 'list' or not name:
             names = npc_card_manager.list_names(guild_id)
             desc = "、".join(names) if names else "目前沒有任何 NPC 卡，請 GM 打 `.npc` 開啟面板建立。"
-            await message.channel.send(embed=discord.Embed(title="📋 NPC／怪物卡列表", description=desc, color=0x00aaff))
+            await private(embed=discord.Embed(title="📋 NPC／怪物卡列表", description=desc, color=0x00aaff))
             return True
         card = npc_card_manager.get(guild_id, name)
         if not card:
-            await message.channel.send(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
         else:
-            await message.channel.send(embed=discord.Embed(title=f"🗒️ {name}", description=_format_npc_card(card), color=0x00aaff))
-        return True
-
-    if sub == 'form':
-        await _send_npc_panel()
+            await private(embed=discord.Embed(title=f"🗒️ {name}", description=_format_npc_card(card), color=0x00aaff))
         return True
 
     if sub == 'hp':
-        if not _is_gm():
-            await message.channel.send(embed=_gm_only_error())
-            return True
         tokens = rest.split(maxsplit=1)
         if len(tokens) < 2:
-            await message.channel.send(embed=discord.Embed(title="❌ 用法", description="`.npc hp npc名稱 +5` / `.npc hp npc名稱 -1d6` / `.npc hp npc名稱 10`", color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 用法", description="`.npc hp npc名稱 +5` / `.npc hp npc名稱 -1d6` / `.npc hp npc名稱 10`", color=0xff0000))
             return True
         name, value_raw = tokens[0], tokens[1]
         if not npc_card_manager.get(guild_id, name):
-            await message.channel.send(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
             return True
         num, is_relative, roll_note, error = _parse_quick_delta(value_raw)
         if error:
-            await message.channel.send(embed=discord.Embed(title="❌ 無法解析", description=error, color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 無法解析", description=error, color=0xff0000))
             return True
         old, new = npc_card_manager.adjust_hp(guild_id, name, num, is_relative)
         desc = f"{roll_note}\n" if roll_note else ""
         desc += f"HP {old} → {new}"
         if new <= 0 and old > 0:
             desc += "\n💀 HP 已降至 0 以下。"
-        await message.channel.send(embed=discord.Embed(title=f"❤️ {name}", description=desc, color=(0xff5555 if new <= 0 else 0x00aaff)))
+        await private(embed=discord.Embed(title=f"❤️ {name}", description=desc, color=(0xff5555 if new <= 0 else 0x00aaff)))
         return True
 
     cc_sub_match = re.match(r'^(?:coc|cc(?:n[12]?|[12])?)$', sub)
@@ -8458,17 +8538,17 @@ async def _dot_npc(message, cmd, cmd_lower):
         bonus_dice = cc_bonus_dice(sub)
         tokens = rest.split(maxsplit=1)
         if len(tokens) < 2:
-            await message.channel.send(embed=discord.Embed(title="❌ 用法", description="`.npc cc 名稱 技能[,技能2,...]`", color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 用法", description="`.npc cc 名稱 技能[,技能2,...]`", color=0xff0000))
             return True
         name, skill_text = tokens[0], tokens[1]
         card = npc_card_manager.get(guild_id, name)
         if not card:
-            await message.channel.send(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 找不到 NPC", description=name, color=0xff0000))
             return True
         skill_lookup = card.get('skills') or {}
         skill_names_req = [s.strip() for s in skill_text.split(',') if s.strip()]
         if not skill_names_req:
-            await message.channel.send(embed=discord.Embed(title="❌ 請提供技能名稱", color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 請提供技能名稱", color=0xff0000))
             return True
         crit_range, fumble_range = get_effective_range(message)
         lines, missing = [], []
@@ -8480,7 +8560,7 @@ async def _dot_npc(message, cmd, cmd_lower):
                 if len(matches) == 1:
                     matched_name, sv = matches[0]
                 elif len(matches) > 1:
-                    await message.channel.send(embed=discord.Embed(
+                    await private(embed=discord.Embed(
                         title="🔎 找到多個符合的技能",
                         description=f"「{sn}」在「{name}」卡上符合多個：{'、'.join(m[0] for m in matches)}，請打完整名稱。",
                         color=0x00aaff,
@@ -8492,7 +8572,7 @@ async def _dot_npc(message, cmd, cmd_lower):
             final_roll, level, bonus_desc, _ = coc_check(sv, bonus_dice, crit_range, fumble_range)
             lines.append(f"{matched_name} ({sv}%)\n{bonus_desc} → 最終擲骰 {final_roll} → **{level}**")
         if missing:
-            await message.channel.send(embed=discord.Embed(title="❌ 找不到技能", description=f"「{name}」卡上沒有：{'、'.join(missing)}", color=0xff0000))
+            await private(embed=discord.Embed(title="❌ 找不到技能", description=f"「{name}」卡上沒有：{'、'.join(missing)}", color=0xff0000))
             if not lines:
                 return True
         title = f"🗡️ {name} CoC 檢定"
@@ -9544,7 +9624,9 @@ class GMTools(discord.ui.View):
 
     @discord.ui.button(label='NPC 管理')
     async def npc_panel(self, interaction, button):
-        await interaction.response.send_message('選擇 NPC 卡操作。', view=NpcFormView(interaction.guild.id), ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        sent = await send_npc_dm(interaction.guild, interaction.channel, interaction.user)
+        await interaction.followup.send('NPC 面板已傳到私訊。' if sent else NPC_DM_ERROR, ephemeral=True)
 
     @discord.ui.button(label='代管角色卡')
     async def pc_panel(self, interaction, button):
@@ -9907,6 +9989,8 @@ async def on_message(message):
 
     # 私訊（DM）沒有 guild，後續大量功能都依賴 message.guild.id，直接忽略避免崩潰
     if message.guild is None:
+        if content.lower() in (".npc", ".npc form"):
+            await _dot_npc(message, content[1:], content[1:].lower())
         return
 
     # 把「xdy+db」換成本頻道啟用角色卡的 DB 值（.calc 指令不支援這個功能）

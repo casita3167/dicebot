@@ -57,7 +57,88 @@ async def download(key):
     return parse(data)
 
 
+class Origin:
+    """Bind a private panel to one GM and the exact original channel or thread."""
+    def __init__(self, guild, channel, user):
+        self.guild = guild
+        self.channel = channel
+        self.uid = user.id
+        self.label = discord.utils.escape_markdown(f'{guild.name} ／ #{channel.name}')
+
+    def resolve(self, ctx, public=False):
+        guild = ctx.client.get_guild(self.guild.id)
+        channel = guild.get_channel_or_thread(self.channel.id) if guild else None
+        member = guild.get_member(self.uid) if guild else None
+        if (ctx.user.id != self.uid or not channel or not member or
+                not ctx.client.pbta_is_gm(guild.id, channel.id, self.uid)):
+            raise ValueError('失去原頻道 GM 權限或頻道已失效，請重新開啟面板。')
+        perms = channel.permissions_for(member)
+        thread = isinstance(channel, discord.Thread)
+        if not perms.view_channel or (thread and channel.is_private() and
+                not perms.manage_threads and not channel.get_member(self.uid)):
+            raise ValueError('你已無法查看原頻道。')
+        if public and not (perms.send_messages_in_threads if thread else perms.send_messages):
+            raise ValueError('你已無法在原頻道發言。')
+        return channel
+
+    async def check(self, ctx):
+        try:
+            self.resolve(ctx)
+            return True
+        except ValueError as exc:
+            await report(ctx, exc)
+            return False
+
+
+class Bound:
+    """Keep interaction replies in DM while database queries use the original scope."""
+    def __init__(self, ctx, origin):
+        self.origin = origin
+        self.guild, self.channel = origin.guild, origin.channel
+        self.user, self.client = ctx.user, ctx.client
+        self.response, self.followup = ctx.response, ctx.followup
+
+
+def bind(ctx, origin):
+    return Bound(ctx, origin) if origin else ctx
+
+
+class RollChoice(discord.ui.View):
+    def __init__(self, origin, roll):
+        super().__init__(timeout=300)
+        self.origin, self.roll = origin, roll
+
+    async def run(self, ctx, public):
+        try:
+            self.origin.resolve(ctx, public)
+            await ctx.response.defer(thinking=True)
+            result = await self.roll(ctx)
+            target = self.origin.resolve(ctx, public)
+            if public:
+                try:
+                    await target.send(result, allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    result = '無法確認公開發送是否成功，請先查看原頻道。\n' + result
+                else:
+                    result = f'已公開至 {self.origin.label}。'
+            else:
+                result = '暗骰｜' + result
+            await ctx.followup.send(result, allowed_mentions=discord.AllowedMentions.none())
+        except ERRORS as exc:
+            await report(ctx, exc)
+
+    @discord.ui.button(label='暗骰（僅私訊）', style=discord.ButtonStyle.primary, row=2)
+    async def private(self, ctx, button):
+        await self.run(ctx, False)
+
+    @discord.ui.button(label='公開擲骰', style=discord.ButtonStyle.secondary, row=2)
+    async def public(self, ctx, button):
+        await self.run(ctx, True)
+
+
 def collection(ctx):
+    if getattr(ctx, "origin", None):
+        ctx.origin.resolve(ctx)
     if not ctx.guild or not ctx.client.pbta_is_gm(ctx.guild.id, ctx.channel.id, ctx.user.id):
         raise ValueError('僅限本頻道 GM。首次登記請輸入 .drgm addgm')
     return pbta.database(ctx).pbta_npc_sheets
@@ -107,32 +188,35 @@ async def refresh(ctx, key, version):
 class Source(discord.ui.Modal, title='用 PbtA 分頁取代本頻道同步清單'):
     url = discord.ui.TextInput(label='試算表連結（知道連結的人可檢視）', max_length=500)
 
-    def __init__(self, version):
+    def __init__(self, version, origin=None):
+        self.origin = origin
         super().__init__()
         self.version = version
 
     async def on_submit(self, interaction):
         try:
-            await refresh(interaction, sheet_id(self.url.value), self.version)
+            await refresh(bind(interaction, self.origin), sheet_id(self.url.value), self.version)
         except ValueError as exc:
             await report(interaction, exc)
 
 
-async def start(ctx, action):
+async def start(ctx, action, origin=None):
+    ctx = bind(ctx, origin)
     try:
         doc = await current(ctx)
         if action == 'bind' or not doc:
-            await ctx.response.send_modal(Source(doc['version'] if doc else None))
+            await ctx.response.send_modal(Source(doc['version'] if doc else None, origin))
         elif action == 'sync':
             await refresh(ctx, doc['key'], doc['version'])
         else:
-            await ctx.response.send_message('選擇 NPC，再按屬性公開擲骰。', view=Picker(doc), ephemeral=True)
+            await ctx.response.send_message('選擇 NPC 和屬性，再選暗骰或公開擲骰。', view=Picker(doc, origin=origin), ephemeral=True)
     except ERRORS as exc:
         await report(ctx, exc)
 
 
 class Picker(discord.ui.View):
-    def __init__(self, doc, page=0, chosen=None):
+    def __init__(self, doc, page=0, chosen=None, origin=None):
+        self.origin = origin
         super().__init__(timeout=300)
         self.version = doc['version']
         cards = doc['cards']
@@ -164,18 +248,28 @@ class Picker(discord.ui.View):
 
     async def show(self, ctx, page, chosen=None, stat=None):
         try:
-            doc = await current(ctx)
+            doc = await current(bind(ctx, self.origin))
             if not doc or doc['version'] != self.version:
                 raise ValueError('清單已更新，請重新按「PbtA 擲骰」。')
             if stat is None:
-                await ctx.response.edit_message(view=Picker(doc,page,chosen))
+                await ctx.response.edit_message(view=Picker(doc,page,chosen,self.origin))
                 return
-            card = doc['cards'][chosen]
-            mod = card['values'][stat]
-            a,b,_,total,outcome = ctx.client.pbta_roller(f'2d6{mod:+}')
-            name = discord.utils.escape_markdown(card['name'])
-            await ctx.response.send_message(
-                f"**{name}｜{STATS[stat]}**　{a} + {b} {mod:+} = **{total}**　{outcome}",
-                allowed_mentions=discord.AllowedMentions.none())
+            async def roll(click):
+                latest = await current(bind(click, self.origin))
+                if not latest or latest['version'] != self.version:
+                    raise ValueError('清單已更新，請重新按「PbtA 擲骰」。')
+                card = latest['cards'][chosen]
+                mod = card['values'][stat]
+                a,b,_,total,outcome = click.client.pbta_roller(f'2d6{mod:+}')
+                name = discord.utils.escape_markdown(card['name'])
+                return f"**{name}｜{STATS[stat]}**　{a} + {b} {mod:+} = **{total}**　{outcome}"
+
+            if self.origin:
+                name = discord.utils.escape_markdown(doc['cards'][chosen]['name'])
+                await ctx.response.send_message(
+                    f"{name} ｜ {STATS[stat]}　公開目的地：{self.origin.label}",
+                    view=RollChoice(self.origin, roll), allowed_mentions=discord.AllowedMentions.none())
+            else:
+                await ctx.response.send_message(await roll(ctx), allowed_mentions=discord.AllowedMentions.none())
         except ERRORS as exc:
             await report(ctx, exc)
