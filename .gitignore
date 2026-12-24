@@ -7,3 +7,16 @@ player-storage-status.*
 archive-*.tar.gz
 .env
 __pycache__/
+
+# Runtime campaign data (existing tracked legacy seeds stay readable)
+gm_data.json
+crit_range_data.json
+growth_channel_whitelist.json
+channel_active_gm.json
+cmd_data.json
+npc_card_data.json
+init_panel_data.json
+chase_panel_data.json
+melee_pending_data.json
+init_sessions_data.json
+chase_sessions_data.json

@@ -714,10 +714,15 @@ async def development_check(message, args):
 # ---------- JSON 持久化基底類別 ----------
 # Only opt in after a verified import of the live server files.
 player_store = None
+settings_store = None
 if __name__ == '__main__' and (os.getenv('PLAYER_STORAGE', 'mongo') == 'mongo' or
                                os.path.isfile('player-import.txt') or os.path.isfile('player-storage-status.txt')):
     from player_storage import start_players, FILES
     player_store = start_players(os.getenv('MONGO_URI'), os.path.dirname(__file__), os.getcwd())
+
+    from settings_storage import Settings, FILES as SETTINGS_FILES
+    settings_store = Settings(player_store.live.database, os.getcwd(),
+                              os.getenv('DICE_SETTINGS_IMPORT_DIR', os.path.dirname(os.path.abspath(__file__))))
 
 
 class JsonStore:
@@ -727,6 +732,7 @@ class JsonStore:
     啟動失敗；這裡統一補上跟 CritRangeManager／ActiveGMManager 一致的容錯行為。）
     """
     def __init__(self, filename):
+        self.settings = settings_store if settings_store and filename in SETTINGS_FILES else None
         self.remote = player_store if player_store and filename in FILES else None
         self.filename = filename
         self.data = self._default_data()
@@ -742,6 +748,9 @@ class JsonStore:
         return self.data
 
     def load(self):
+        if self.settings:
+            self.data = self._decode(self.settings.read(self.filename))
+            return
         if self.remote:
             from copy import deepcopy
             self.data = deepcopy(self.remote.data[self.filename])
@@ -757,6 +766,18 @@ class JsonStore:
             self.data = self._default_data()
 
     def save(self):
+        if self.settings:
+            try:
+                self.settings.write(self.filename, self._encode())
+            except Exception:
+                try:
+                    restored = self._decode(self.settings.reload(self.filename))
+                    self.data.clear()
+                    self.data.update(restored)
+                except Exception:
+                    raise SystemExit('無法確認團務設定，停止服務以免覆寫') from None
+                raise RuntimeError('團務設定寫入失敗，已從 MongoDB 重新載入') from None
+            return
         if self.remote:
             try:
                 from copy import deepcopy
@@ -855,8 +876,9 @@ class CritRangeManager(JsonStore):
                 continue
         if format_changed:
             print(f"⚠️ {self.filename} 內含舊版大成功/大失敗設定格式，已自動略過舊資料。請各位 GM 使用 `.drgm ran 大成功/大失敗` 重新設定一次。")
-            self.data = migrated
-            self.save()
+            if not self.settings:
+                self.data = migrated
+                self.save()
         return migrated
 
     def _encode(self):
@@ -2784,32 +2806,27 @@ PC_PENDING_TIMEOUT = 120  # 秒
 #   {'kind': 'dex', 'dex': int, 'skill': int或None}                — 面板「➕ 登記 NPC」或「⚔️ 敏捷作為先攻」直接登記
 #   {'kind': 'roll_check', 'roll': int, 'level': str}              — 面板「🎲 擲骰檢定作為先攻」後接 .cc 技能檢定
 #   {'kind': 'roll_generic', 'roll': int}                          — 面板「🎲 擲骰檢定作為先攻」後接通用骰子 xdy+z／xdy
-# 先攻名單持久化：每次變動就整份寫回 JSON 檔，bot 更新程式／重啟後名單不會消失。
+# 先攻名單持久化：每次變動就寫回儲存區，bot 更新程式／重啟後名單不會消失。
 # 名單只會在這三種情況被刪掉：GM 按「🧹 清空」、GM 按「🏁 結束戰鬥」、條目被移除到整份變空。
 # （init_pending 是 60 秒內等擲骰的暫時狀態，不需要也不適合持久化。）
-INIT_SESSIONS_FILE = 'init_sessions_data.json'
+class SessionStore(JsonStore):
+    def _decode(self, raw):
+        sessions = {}
+        for key, session in raw.items():
+            guild, channel = map(int, key.split(':'))
+            if self.filename == 'chase_sessions_data.json':
+                for field in ('obstacles', 'hazards'):
+                    session[field] = {int(k): v for k, v in session.get(field, {}).items()}
+            sessions[guild, channel] = session
+        return sessions
 
-def _load_init_sessions():
-    """啟動時載回上次的先攻名單。JSON 的 key 是 "guild_id:channel_id" 字串，載回時轉回 tuple。"""
-    if not os.path.exists(INIT_SESSIONS_FILE):
-        return {}
-    try:
-        with open(INIT_SESSIONS_FILE, 'r', encoding='utf-8') as f:
-            raw = json.load(f)
-        return {tuple(int(x) for x in k.split(':')): v for k, v in raw.items()}
-    except Exception as e:
-        print(f"⚠️ 讀取 {INIT_SESSIONS_FILE} 失敗，將以空白先攻名單啟動：{e}")
-        return {}
+    def _encode(self):
+        return {f"{g}:{c}": v for (g, c), v in self.data.items()}
 
-init_sessions = _load_init_sessions()
 
-def init_sessions_save():
-    """先攻名單有任何變動就呼叫這個把整份寫回檔案。"""
-    try:
-        with open(INIT_SESSIONS_FILE, 'w', encoding='utf-8') as f:
-            json.dump({f"{k[0]}:{k[1]}": v for k, v in init_sessions.items()}, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"⚠️ 寫入 {INIT_SESSIONS_FILE} 失敗（名單仍在記憶體中正常運作）：{e}")
+init_store = SessionStore('init_sessions_data.json')
+init_sessions = init_store.data
+init_sessions_save = init_store.save
 
 
 # 面板「🎲 擲骰檢定作為先攻」的暫存狀態：{(guild_id, channel_id, user_id): {'name': str, 'expire': timestamp}}
@@ -2840,7 +2857,8 @@ init_panel_tracker = InitPanelTracker()
 # {(guild_id, channel_id): {'length': int, 'obstacles': {位置: 說明}, 'participants': {名字: {'role': 'pursuer'或'evader', 'position': int, 'target': 名字或None}}}}
 # 簡化模型：同一場追逐共用一條「區位軌道」跟同一組障礙設定，但每個人的位置各自獨立記錄，
 # 藉此支援多名追逐者/逃跑者分頭跑（各自進度不同步），實務上仍建議分頭差異太大時另開一場（面板「🎲 隨機產生賽道」）。
-chase_sessions = {}
+chase_store = SessionStore('chase_sessions_data.json')
+chase_sessions = chase_store.data
 
 class ChasePanelTracker(JsonStore):
     """記錄每個頻道『最新一份 `.chase` 面板』的訊息 ID，機制跟 InitPanelTracker 一樣：
@@ -6305,6 +6323,7 @@ class ChaseSpeedCheckModal(discord.ui.Modal, title="🚦 速度檢定"):
             elif p.get('chase_outcome') == 'started':
                 verdict_lines.append(f"「{name}」MOV {p['mov']} ≧「{p['target']}」MOV {target['mov']} → 正式進入追逐")
 
+        chase_store.save()
         desc_lines = ["**檢定結果：**"] + (applied or ["（沒有套用任何結果）"])
         if verdict_lines:
             desc_lines.append("\n**追／逃判定：**")
@@ -6392,6 +6411,7 @@ class ChaseHazardModal(discord.ui.Modal, title="⚠️ 設置障礙／危害"):
 
         session['obstacles'] = new_obstacles
         session['hazards'] = new_hazards
+        chase_store.save()
         embed = format_chase_embed(session)
         if errors:
             embed.add_field(name="⚠️ 有些內容跳過或修正了", value="\n".join(errors)[:1024], inline=False)
@@ -6461,6 +6481,7 @@ class ChaseParticipantDetailModal(discord.ui.Modal, title="🏃 填寫參戰者�
                 errors.append(f"「{name}」指定的目標「{p['target']}」不在名單裡，先設為未指定，之後可以再編輯補上")
                 p['target'] = None
 
+        chase_store.save()
         embed = format_chase_embed(session)
         if touched:
             embed.set_footer(text=f"這次新增／更新：{'、'.join(touched)}")
@@ -6620,6 +6641,7 @@ class ChaseRandomLengthModal(discord.ui.Modal, title="🎲 隨機產生賽道"):
             for p in participants.values():
                 p['position'] = max(1, min(length_val, p['position']))
         chase_sessions[key] = {'length': length_val, 'obstacles': obstacles, 'hazards': hazards, 'participants': participants}
+        chase_store.save()
         await interaction.channel.send(
             embed=format_chase_embed(chase_sessions[key]).set_footer(
                 text="每個區位都是照1D100 表（01-59淨空/60-84一般/85-95困難/96-100極端）隨機決定的。"
@@ -6768,6 +6790,7 @@ class ChasePanelView(discord.ui.View):
             )
             return
         round_no, action_counts = _chase_start_round(session)
+        chase_store.save()
         lines = [f"{name}：{session['participants'][name]['actions_left']} 點" for name in session['participants']]
         await interaction.response.edit_message(embed=format_chase_embed(session), view=self)
         await interaction.followup.send(embed=discord.Embed(
@@ -6813,6 +6836,7 @@ class ChasePanelView(discord.ui.View):
         if not session:
             await interaction.response.send_message("本頻道目前沒有進行中的追逐。", ephemeral=True)
             return
+        chase_store.save()
         await interaction.response.edit_message(embed=_chase_empty_embed(), view=self)
         await interaction.followup.send(embed=discord.Embed(title="✅ 追逐已結束", color=0x00aaff))
 
@@ -6993,6 +7017,7 @@ class ChaseMoveModal(discord.ui.Modal, title="🏃 移動參戰者"):
             p['position'] = new_pos
             moved_lines.append(f"{name}：{old_pos} → {new_pos}")
 
+        chase_store.save()
         # 收尾：把第一段下拉選單設成失效，避免同一份選單被重複使用
         if self.select_view:
             self.select_view.select.disabled = True
@@ -7101,6 +7126,7 @@ class ChaseAttackSkillModal(discord.ui.Modal, title="⚔️ 攻擊技能"):
         range_note = f"（跨 {distance} 個節點射擊，懲罰骰 {abs(bonus_dice)}）" if distance > 0 else ""
 
         actor['actions_left'] -= 1
+        chase_store.save()
         await interaction.response.send_message(
             embed=discord.Embed(title="✅ 已發動攻擊", description=f"「{self.actor_name}」對「{self.target_name}」發動攻擊，消耗 1 點行動（剩餘 {actor['actions_left']}）。", color=0x00aaff),
             ephemeral=True,
@@ -7173,6 +7199,7 @@ class ChaseActionTypeView(discord.ui.View):
         old_pos = actor['position']
         actor['position'] = min(session['length'], old_pos + 1)
         actor['actions_left'] -= 1
+        chase_store.save()
         for child in self.children:
             child.disabled = True
         await interaction.response.edit_message(
@@ -7202,6 +7229,7 @@ class ChaseActionTypeView(discord.ui.View):
         if not actor:
             return
         actor['actions_left'] -= 1
+        chase_store.save()
         for child in self.children:
             child.disabled = True
         await interaction.response.edit_message(
