@@ -250,3 +250,17 @@ class TestPbtA(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await pbta.rulebook(self.ctx)).get('threshold'))
         await self.submit('設定規則','霍格華茲','忠誠 狡詐 聰穎 英勇 魔法','0 1 1 -1 2')
         self.assertEqual((await pbta.rulebook(self.ctx))['threshold'],3)
+
+    async def test_numeric_character_prompt(self):
+        config = pbta.rules('團', '英勇 狡詐 聰穎 忠誠 魔法', '0 1 1 -1 2')
+        def prompt(card=None):
+            return pbta.Form('設定角色', config, card).children[1].to_component_dict()
+        field = prompt()
+        self.assertIn('英勇、狡詐、聰穎、忠誠、魔法', field['label'])
+        self.assertEqual(field['placeholder'], '0 1 1 -1 2')
+        self.assertEqual(prompt(dict(name='甲',values=[2,1,1,0,-1]))['value'],'2 1 1 0 -1')
+        config = pbta.rules('團',' '.join(f'屬性{i}' for i in range(20)), '')
+        self.assertLessEqual(len(prompt()['label']),45)
+        self.assertEqual(len(pbta.numbers(prompt()['placeholder'],20)),20)
+        config = pbta.rules('團','智 力','範例：1 2')
+        self.assertEqual(prompt()['label'],'模板名稱')

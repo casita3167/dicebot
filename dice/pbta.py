@@ -422,7 +422,13 @@ class Form(discord.ui.Modal):
             if config['templates']:
                 field('模板名稱', '、'.join(config['templates']), card['template'] if card else '')
             else:
-                field('依序填初始值，升級加成另計',' '.join(config['stats']),
+                stats = config['stats']
+                order = '、'.join(stats)
+                title = f'{order}｜初始值只填數字，用空格隔開（升級另計）'
+                if len(title.encode('utf-16-le')) > 90:
+                    title = f'依面板順序填 {len(stats)} 個整數（空格分隔，升級另計）'
+                example = config['pool'] or ([2, 1, 0, -1, 1] * 4)[:len(stats)]
+                field(title, ' '.join(map(str, example)),
                       ' '.join(map(str,card['values'])) if card else '',size=150)
         else:
             field('動作名（同名會更新）','施展魔法',move['name'] if move else '')
